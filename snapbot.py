@@ -17,7 +17,7 @@ FIXED IN v3.1:
 """
 
 import os, sys, json, re, logging, asyncio, requests, time
-import zipfile, io, math, pickle
+import zipfile, io, math, pickle, base64
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -39,6 +39,12 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 if not TOKEN:
     sys.exit("❌  Set TELEGRAM_BOT_TOKEN in your .env file.")
 
+TELEGRAM_PROXY_URL = (os.getenv("TELEGRAM_PROXY_URL") or "").strip()
+TELEGRAM_CONNECT_TIMEOUT = float(os.getenv("TELEGRAM_CONNECT_TIMEOUT", "20"))
+TELEGRAM_READ_TIMEOUT = float(os.getenv("TELEGRAM_READ_TIMEOUT", "30"))
+TELEGRAM_WRITE_TIMEOUT = float(os.getenv("TELEGRAM_WRITE_TIMEOUT", "30"))
+TELEGRAM_POOL_TIMEOUT = float(os.getenv("TELEGRAM_POOL_TIMEOUT", "30"))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s │ %(levelname)-8s │ %(message)s",
@@ -46,6 +52,32 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 Path("snapchat_downloads").mkdir(exist_ok=True)
+
+
+def _apply_ptb_updater_slots_compat() -> None:
+    """
+    Compatibility shim for python-telegram-bot versions where Updater.__slots__
+    is missing _Updater__polling_cleanup_cb but __init__ still assigns it.
+    """
+    try:
+        import telegram.ext._applicationbuilder as _ptb_appbuilder
+        import telegram.ext._updater as _ptb_updater
+    except Exception:
+        return
+
+    missing_slot = "_Updater__polling_cleanup_cb"
+    slots = getattr(_ptb_updater.Updater, "__slots__", ())
+    if missing_slot in slots:
+        return
+
+    class _PatchedUpdater(_ptb_updater.Updater):
+        __slots__ = tuple(slots) + (missing_slot,)
+
+    _ptb_updater.Updater = _PatchedUpdater
+    _ptb_appbuilder.Updater = _PatchedUpdater
+    logger.warning(
+        "Applied Updater compatibility shim for python-telegram-bot __slots__ bug."
+    )
 
 # ─────────────────────────────────────────────────────────────
 # CONSTANTS
@@ -55,6 +87,8 @@ MAX_ZIP_PER_FILE = 45       # files per ZIP before splitting
 SEND_DELAY       = 0.7      # seconds between Telegram sends
 DOWNLOAD_RETRY   = 3
 TRACK_INTERVAL   = 300      # seconds between notification checks
+AUTO_SEND_MAX    = int(os.getenv("AUTO_SEND_MAX", "25"))  # max snaps auto-sent per alert
+FIRST_TRACK_CHECK = 20      # seconds after startup for first check
 MAX_HISTORY      = 10       # searches remembered per user
 
 DATA_FILE = Path("bot_data.pkl")
@@ -71,6 +105,13 @@ class SnapContent:
     timestamp:    int
     views:        int  = 0
     is_spotlight: bool = False
+    alt_urls:     tuple = ()   # extra rendition URLs (higher quality candidates)
+
+@dataclass
+class Highlight:
+    title:     str
+    timestamp: int                 # last update of the highlight
+    items:     List[SnapContent]
 
 @dataclass
 class UserTrack:
@@ -78,6 +119,7 @@ class UserTrack:
     username:        str
     last_check:      float
     last_story_time: int = 0
+    auto_send:       bool = False  # send new snaps straight to the chat
 
 @dataclass
 class BotStats:
@@ -88,21 +130,39 @@ class BotStats:
 # ─────────────────────────────────────────────────────────────
 # PERSISTENT STORAGE
 # ─────────────────────────────────────────────────────────────
+class _RemapMainUnpickler(pickle.Unpickler):
+    """Unpickles classes saved as '__main__.X' when the module was imported
+    under a different name (Docker, wrappers, tests)."""
+    def find_class(self, module, name):
+        if module == "__main__":
+            module = __name__
+        return super().find_class(module, name)
+
 def _load_data() -> Dict:
     if DATA_FILE.exists():
         try:
             with open(DATA_FILE, "rb") as f:
-                return pickle.load(f)
+                return _RemapMainUnpickler(f).load()
         except Exception as e:
             logger.warning(f"Could not load data: {e}")
     return {"tracks": {}, "stats": BotStats(), "history": {}}
 
 def _save_data():
+    # Write to a temp file and swap it in, so a failed write (e.g. disk full)
+    # can never leave bot_data.pkl empty and lose every tracked user.
+    tmp = DATA_FILE.with_name(DATA_FILE.name + ".tmp")
     try:
-        with open(DATA_FILE, "wb") as f:
+        with open(tmp, "wb") as f:
             pickle.dump(_db, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, DATA_FILE)
     except Exception as e:
         logger.error(f"Save error: {e}")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 _db:          Dict                  = _load_data()
 user_tracks:  Dict[str, UserTrack]  = _db.setdefault("tracks",  {})
@@ -277,10 +337,185 @@ class SnapchatDownloader:
                 )
                 if m:
                     return json.loads(m.group(1))
+                # Current site (Next.js App Router): no __NEXT_DATA__ any more,
+                # the data is streamed in self.__next_f.push([...]) scripts.
+                rows = self._parse_rsc_payload(html)
+                if rows:
+                    return {"__rsc__": rows, "__ld__": self._parse_ld_json(html)}
             except Exception as e:
                 logger.debug(f"fetch error ({url}): {e}")
         logger.warning(f"No JSON found for @{username}")
         return None
+
+    # ── New page format (React Server Components stream) ────────────────────
+    _RSC_PUSH_RE = re.compile(r'self\.__next_f\.push\((\[.*?\])\)</script>', re.DOTALL)
+    _RSC_ROW_RE  = re.compile(rb'([0-9a-f]+):([A-Z]*)')
+
+    @classmethod
+    def _parse_rsc_payload(cls, html: str) -> List:
+        """Decode the RSC stream into the list of its JSON data rows."""
+        parts = []
+        for chunk in cls._RSC_PUSH_RE.findall(html):
+            try:
+                arr = json.loads(chunk)
+            except ValueError:
+                continue
+            if len(arr) > 1 and arr[0] == 1 and isinstance(arr[1], str):
+                parts.append(arr[1])
+        buf = "".join(parts).encode("utf-8")
+        rows, i = [], 0
+        while i < len(buf):
+            m = cls._RSC_ROW_RE.match(buf, i)
+            if not m:                                  # not a row start → next line
+                j = buf.find(b"\n", i)
+                i = len(buf) if j < 0 else j + 1
+                continue
+            tag, i = m.group(2), m.end()
+            if tag == b"T":                            # T<hex byte length>,<text>
+                comma = buf.find(b",", i)
+                if comma < 0:
+                    break
+                try:
+                    i = comma + 1 + int(buf[i:comma], 16)
+                except ValueError:
+                    i = comma + 1
+                continue
+            j = buf.find(b"\n", i)
+            j = len(buf) if j < 0 else j
+            raw, i = buf[i:j], j + 1
+            if tag:                                    # module / hint rows: no data
+                continue
+            try:
+                rows.append(json.loads(raw))
+            except ValueError:
+                pass
+        return rows
+
+    @staticmethod
+    def _parse_ld_json(html: str) -> List[Dict]:
+        out: List[Dict] = []
+        for blk in re.findall(r'<script type="application/ld\+json">(.*?)</script>',
+                              html, re.DOTALL):
+            try:
+                j = json.loads(blk)
+            except ValueError:
+                continue
+            if isinstance(j, dict):
+                out.append(j)
+            elif isinstance(j, list):
+                out.extend(x for x in j if isinstance(x, dict))
+        return out
+
+    @staticmethod
+    def _ms_to_s(v) -> int:
+        try:
+            ms = int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+        return ms // 1000 if ms > 1_000_000_000_000 else 0
+
+    @staticmethod
+    def _ts_from_snap_id(snap_id) -> int:
+        """Snap IDs end in two 8-char base64url blocks holding ms timestamps
+        (+ 6 padding chars); the second one is the capture/post time."""
+        if not isinstance(snap_id, str) or len(snap_id) < 40:
+            return 0
+        try:
+            ms = int.from_bytes(base64.urlsafe_b64decode(snap_id[-14:-6]), "big")
+        except ValueError:
+            return 0
+        sec = ms // 1000
+        return sec if 1_300_000_000 < sec < time.time() + 86400 else 0
+
+    @staticmethod
+    def _rsc_entries(rows: List) -> List[Dict]:
+        """Every object carrying a `playback` dict (live story / highlight / spotlight)."""
+        out, stack = [], list(reversed(rows))
+        while stack:
+            o = stack.pop()
+            if isinstance(o, dict):
+                if isinstance(o.get("playback"), dict):
+                    out.append(o)
+                stack.extend(reversed(list(o.values())))
+            elif isinstance(o, list):
+                stack.extend(reversed(o))
+        return out
+
+    def _parse_rsc(self, data: Dict, username: str
+                   ) -> Tuple[List[SnapContent], List[SnapContent], List[Highlight]]:
+        stories: List[SnapContent] = []
+        spots:   List[SnapContent] = []
+        highlights: List[Highlight] = []
+        seen = set()
+
+        def _add(bucket, c):
+            if c and c.media_url not in seen:
+                seen.add(c.media_url)
+                bucket.append(c)
+
+        for e in self._rsc_entries(data.get("__rsc__") or []):
+            pb   = e["playback"]
+            tile = e.get("tile") if isinstance(e.get("tile"), dict) else {}
+            kind = pb.get("kind")
+
+            if kind == "spotlight":
+                v   = pb.get("video") if isinstance(pb.get("video"), dict) else {}
+                url = v.get("videoUrl") or ""
+                if not (isinstance(url, str) and url.startswith("http")):
+                    continue
+                ts = (self._ms_to_s(v.get("uploadTimestampMs"))
+                      or self._ms_to_s(e.get("postedAtMs"))
+                      or self._ts_from_snap_id(v.get("id")) or int(time.time()))
+                views = max(int(tile.get("viewCount") or 0), int(v.get("viewCount") or 0))
+                _add(spots, SnapContent(username=username, media_url=url, media_type=1,
+                                        timestamp=ts, views=views, is_spotlight=True))
+
+            elif kind == "story":
+                href = str(e.get("href") or tile.get("href") or "")
+                is_hl = "/highlight/" in href or tile.get("contentType") == "story"
+                fallback = (self._ms_to_s(pb.get("dateMs"))
+                            or self._ms_to_s(e.get("postedAtMs")) or int(time.time()))
+                seq = pb.get("sequence") if isinstance(pb.get("sequence"), dict) else {}
+                hl_items: List[SnapContent] = []
+                hl_seen = set()
+                for item in seq.get("items") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    url = item.get("src") or ""
+                    if not (isinstance(url, str) and url.startswith("http")):
+                        continue
+                    c = SnapContent(username=username, media_url=url,
+                                    media_type=1 if item.get("kind") == "video" else 0,
+                                    timestamp=self._ts_from_snap_id(item.get("id")) or fallback)
+                    if not is_hl:
+                        _add(stories, c)
+                    elif url not in hl_seen:   # a highlight keeps every snap it holds
+                        hl_seen.add(url)
+                        hl_items.append(c)
+                if hl_items:
+                    title = str(pb.get("title") or tile.get("title") or "").strip()
+                    highlights.append(Highlight(
+                        title=(title if title and title.lower() != username
+                               else f"Untitled {len(highlights) + 1}"),
+                        timestamp=fallback, items=hl_items))
+
+        # SEO JSON-LD carries spotlight videos too — use it if the stream had none
+        if not spots:
+            for j in data.get("__ld__") or []:
+                url = j.get("contentUrl") or ""
+                if j.get("@type") != "VideoObject" or not str(url).startswith("http"):
+                    continue
+                try:
+                    ts = int(datetime.fromisoformat(
+                        str(j.get("uploadDate", "")).replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    ts = int(time.time())
+                _add(spots, SnapContent(username=username, media_url=url, media_type=1,
+                                        timestamp=ts, is_spotlight=True))
+
+        stories.sort(key=lambda x: x.timestamp, reverse=True)
+        spots.sort(key=lambda x: x.views, reverse=True)
+        return stories, spots, highlights
 
     # ── URL extraction — tries every possible field ─────────────────────────
     @staticmethod
@@ -324,6 +559,62 @@ class SnapchatDownloader:
                         return val
 
         return ""
+
+    # ── ALL rendition URLs in quality-priority order ────────────────────────
+    @staticmethod
+    def _extract_url_candidates(snap: Dict, spotlight: bool) -> List[str]:
+        """
+        Every valid http URL found on the snap, best-quality first
+        (same priority rules as _extract_url, then the remaining fields).
+        """
+        keys = (("mediaUrl2", "mediaUrl", "overlayUrl", "url") if spotlight
+                else ("mediaUrl", "mediaUrl2", "overlayUrl", "url"))
+        snap_urls = snap.get("snapUrls", {})
+        out: List[str] = []
+
+        def _add(v):
+            if (isinstance(v, str) and v.startswith("http")
+                    and v not in out and not any(
+                        m in v.lower() for m in ("thumb", "preview", "=low"))):
+                out.append(v)
+
+        if isinstance(snap_urls, dict):
+            for k in keys:                       _add(snap_urls.get(k, ""))
+            for k in snap_urls:                  # anything else that looks real
+                if isinstance(k, str) and k not in keys:
+                    _add(snap_urls.get(k, ""))
+        elif isinstance(snap_urls, str):
+            _add(snap_urls)
+
+        for key in ("mediaUrl2", "mediaUrl", "url", "videoUrl", "imageUrl",
+                    "overlayUrl", "cdnUrl", "downloadUrl"):
+            _add(snap.get(key, ""))
+
+        for media_key in ("media", "snapMedia", "content"):
+            m = snap.get(media_key, {})
+            if isinstance(m, dict):
+                for key in ("mediaUrl2", "mediaUrl", "url", "src"):
+                    _add(m.get(key, ""))
+        return out
+
+    # ── Higher-quality URL variants for one URL ─────────────────────────────
+    @staticmethod
+    def _quality_variants(url: str) -> List[str]:
+        """
+        Derive possible higher-bitrate renditions from CDN quality markers.
+        Only used when they actually return MORE bytes than the original.
+        """
+        swaps = (
+            ("/low/",  "/high/"),  ("_low.",  "_high."),  ("-low.", "-high."),
+            ("low_",   "high_"),   ("=low",   "=high"),
+        )
+        out: List[str] = []
+        for a, b in swaps:
+            if a in url:
+                v = url.replace(a, b)
+                if v not in out:
+                    out.append(v)
+        return out
 
     # ── Timestamp extraction — tries every known field ──────────────────────
     @staticmethod
@@ -384,7 +675,11 @@ class SnapchatDownloader:
     # ── Snap extractor ──────────────────────────────────────────────────────
     @staticmethod
     def _extract_snap(snap: Dict, username: str, spotlight: bool) -> Optional["SnapContent"]:
-        url = SnapchatDownloader._extract_url(snap, spotlight=spotlight)
+        cands = SnapchatDownloader._extract_url_candidates(snap, spotlight)
+        url = cands[0] if cands else ""
+        if not url:
+            # legacy fallback in case candidates found nothing
+            url = SnapchatDownloader._extract_url(snap, spotlight=spotlight)
         if not url:
             return None
 
@@ -401,6 +696,7 @@ class SnapchatDownloader:
             timestamp=ts,
             views=int(snap.get("viewCount", snap.get("views", 0)) or 0),
             is_spotlight=spotlight,
+            alt_urls=tuple(cands[1:]) if len(cands) > 1 else (),
         )
 
     # ── Story parser ────────────────────────────────────────────────────────
@@ -409,13 +705,13 @@ class SnapchatDownloader:
         seen = set()
         try:
             pp    = data.get("props", {}).get("pageProps", {})
-            story = pp.get("story", {})
-            snaps = story.get("snapList") or story.get("snaps", [])
+            story = pp.get("story") or {}
+            snaps = story.get("snapList") or story.get("snaps") or []
 
             # Also check userProfile.publicStories for some account types
-            user_profile = pp.get("userProfile", {})
-            pub = user_profile.get("publicStories", {})
-            extra_snaps = pub.get("snapList", [])
+            user_profile = pp.get("userProfile") or {}
+            pub = user_profile.get("publicStories") or {}
+            extra_snaps = pub.get("snapList") or []
 
             for s in list(snaps) + list(extra_snaps):
                 c = self._extract_snap(s, username, False)
@@ -449,7 +745,7 @@ class SnapchatDownloader:
                     sections.append(item)
 
             # Some profiles store spotlights directly under userProfile
-            user_profile = pp.get("userProfile", {})
+            user_profile = pp.get("userProfile") or {}
             for key in ("spotlightHighlights", "highlights"):
                 extra = user_profile.get(key)
                 if isinstance(extra, list):
@@ -471,18 +767,29 @@ class SnapchatDownloader:
         return out
 
     # ── Public API ──────────────────────────────────────────────────────────
-    def get_all(self, username: str) -> Tuple[List[SnapContent], List[SnapContent]]:
+    def get_full(self, username: str
+                 ) -> Tuple[List[SnapContent], List[SnapContent], List[Highlight]]:
+        """Stories, spotlights and saved highlights of a public profile."""
         data = self._fetch_json(username)
         if not data:
-            return [], []
-        stories    = self._parse_stories(data, username)
-        spotlights = self._parse_spotlights(data, username)
+            return [], [], []
+        highlights: List[Highlight] = []
+        if "__rsc__" in data:
+            stories, spotlights, highlights = self._parse_rsc(data, username)
+        else:   # old page format: highlights are mixed into spotlights
+            stories    = self._parse_stories(data, username)
+            spotlights = self._parse_spotlights(data, username)
 
         # Cross-dedup: remove any spotlight URL already in stories
         story_urls = {s.media_url for s in stories}
         spotlights = [sp for sp in spotlights if sp.media_url not in story_urls]
 
-        logger.info(f"@{username}: {len(stories)} stories, {len(spotlights)} spotlights")
+        logger.info(f"@{username}: {len(stories)} stories, {len(spotlights)} spotlights, "
+                    f"{len(highlights)} highlights")
+        return stories, spotlights, highlights
+
+    def get_all(self, username: str) -> Tuple[List[SnapContent], List[SnapContent]]:
+        stories, spotlights, _ = self.get_full(username)
         return stories, spotlights
 
     @staticmethod
@@ -516,54 +823,98 @@ class SnapchatDownloader:
             "Origin": "https://www.snapchat.com",
         }
 
-        for attempt in range(1, DOWNLOAD_RETRY + 1):
+        # ── HIGH-QUALITY candidate ladder ────────────────────────────────
+        # 1) primary URL (already the clean/highest-priority rendition)
+        # 2) alternate rendition URLs stored on the item (in priority order)
+        #    → first success wins, so watermark-free preference is preserved
+        # 3) derived quality-marker variants ("/low/"→"/high/" etc.)
+        #    → accepted ONLY if they return MORE bytes than current best
+        alts = list(getattr(content, "alt_urls", ()) or ())
+        urls: List[str] = [content.media_url]
+        for u in alts:
+            if u and u not in urls:
+                urls.append(u)
+        upgrades: List[str] = []
+        for u in list(urls):
+            for v in self._quality_variants(u):
+                if v not in urls and v not in upgrades:
+                    upgrades.append(v)
+
+        def _fetch_one(u: str) -> Optional[Tuple[bytes, str]]:
+            for attempt in range(1, DOWNLOAD_RETRY + 1):
+                try:
+                    # stream=False: load the entire file into memory at once.
+                    r = requests.get(
+                        u,
+                        headers=dl_headers,
+                        timeout=60,       # generous timeout for large videos
+                        stream=False,
+                        allow_redirects=True,
+                    )
+                    r.raise_for_status()
+                    data = r.content
+                    if not data or len(data) < 16:
+                        raise ValueError(
+                            f"Response too small: {len(data) if data else 0} bytes")
+                    ct = r.headers.get("Content-Type", "")
+                    return data, ct
+                except Exception as e:
+                    logger.warning(
+                        f"Download attempt {attempt}/{DOWNLOAD_RETRY} failed: {e}")
+                    if attempt < DOWNLOAD_RETRY:
+                        time.sleep(2 * attempt)
+            return None
+
+        best_data: Optional[bytes] = None
+        best_ct: str = ""
+        best_url: str = ""
+
+        # Phase 1 — priority URLs, first success wins
+        for u in urls:
+            got = _fetch_one(u)
+            if got is not None:
+                best_data, best_ct, best_url = got[0], got[1], u
+                break
+
+        if best_data is None:
+            logger.error(f"All {DOWNLOAD_RETRY} attempts failed: "
+                         f"{content.media_url[:80]}")
+            return None
+
+        # Phase 2 — optional higher-bitrate upgrades (strictly larger only)
+        for v in upgrades:
             try:
-                # stream=False: load the entire file into memory at once.
-                # This is identical to how images are downloaded and works
-                # reliably for both small images and large video files.
-                r = requests.get(
-                    content.media_url,
-                    headers=dl_headers,
-                    timeout=60,       # generous timeout for large video files
-                    stream=False,     # same as image download — load all at once
-                    allow_redirects=True,
-                )
-                r.raise_for_status()
+                r = requests.get(v, headers=dl_headers, timeout=60,
+                                 stream=False, allow_redirects=True)
+                if r.status_code == 200 and r.content and len(r.content) > len(best_data):
+                    logger.info(f"Quality upgrade: {len(best_data):,} → "
+                                f"{len(r.content):,} bytes")
+                    best_data = r.content
+                    best_ct = r.headers.get("Content-Type", "")
+                    best_url = v
+            except Exception:
+                continue   # upgrade is optional — keep what we have
 
-                data = r.content
-                if not data or len(data) < 16:
-                    raise ValueError(f"Response too small: {len(data) if data else 0} bytes")
-
-                # Detect extension from real bytes — same logic for image & video
-                ext = _detect_extension(
-                    data,
-                    r.headers.get("Content-Type", ""),
-                    content.media_url,
-                )
-                logger.debug(
-                    f"Downloaded {len(data):,} bytes  ext={ext}  "
-                    f"ct={r.headers.get('Content-Type', '?')}"
-                )
-                return data, ext
-
-            except Exception as e:
-                logger.warning(f"Download attempt {attempt}/{DOWNLOAD_RETRY} failed: {e}")
-                if attempt < DOWNLOAD_RETRY:
-                    time.sleep(2 * attempt)
-
-        logger.error(f"All {DOWNLOAD_RETRY} attempts failed: {content.media_url[:80]}")
-        return None
+        ext = _detect_extension(best_data, best_ct, best_url)
+        logger.debug(
+            f"Downloaded {len(best_data):,} bytes  ext={ext}  url={best_url[:80]}"
+        )
+        return best_data, ext
 
 # ─────────────────────────────────────────────────────────────
 # UTILITIES
 # ─────────────────────────────────────────────────────────────
 def make_filename(c: SnapContent, ext: str = "") -> str:
-    """ext should come from _detect_extension() on real bytes, not JSON media_type."""
-    dt   = datetime.fromtimestamp(c.timestamp)
+    """ext should come from _detect_extension() on real bytes, not JSON media_type.
+
+    Format: username_date  →  e.g. john_2026-08-23.mp4
+    Kept short so 'Save to Gallery' / 3-dot download shows a clean
+    username_date name on web + Android + iOS (Files).
+    """
+    dt = datetime.fromtimestamp(c.timestamp)
     if not ext:
         ext = "jpg" if c.media_type == 0 else "mp4"
-    kind = "spotlight" if c.is_spotlight else "story"
-    return f"{c.username}_{kind}_{dt.strftime('%Y-%m-%d_%H-%M-%S')}.{ext}"
+    return f"{c.username}_{dt.strftime('%Y-%m-%d')}.{ext}"
 
 def human_age(ts: int) -> str:
     d = int(time.time() - ts)
@@ -591,8 +942,53 @@ def filter_items(items: List[SnapContent], ftype: str) -> List[SnapContent]:
     if ftype == "vid": return [i for i in items if i.media_type == 1]
     return items
 
+def _highlight_for_kind(sess: Dict, kind: str) -> Optional[Highlight]:
+    """kind 'hl<N>' → the N-th saved highlight of the session."""
+    hls = sess.get("highlights") or []
+    if kind.startswith("hl") and kind[2:].isdigit() and int(kind[2:]) < len(hls):
+        return hls[int(kind[2:])]
+    return None
+
+def all_highlight_items(sess: Dict) -> List[SnapContent]:
+    return [c for h in sess.get("highlights") or [] for c in h.items]
+
+def everything(sess: Dict) -> List[SnapContent]:
+    return sess["stories"] + sess["spotlights"] + all_highlight_items(sess)
+
 def pool_for_kind(sess: Dict, kind: str) -> List[SnapContent]:
+    if kind == "hlall":
+        return all_highlight_items(sess)
+    if kind.startswith("hl"):
+        h = _highlight_for_kind(sess, kind)
+        return h.items if h else []
     return sess[{"stories": "stories", "recent": "recent", "spots": "spotlights"}[kind]]
+
+def md_safe(text: str) -> str:
+    """Drop characters that break Telegram's legacy Markdown (for use inside *bold*)."""
+    return re.sub(r"[*_`\[\]]", "", text or "")
+
+def md_escape(text: str) -> str:
+    """Backslash-escape legacy-Markdown characters (for use OUTSIDE *bold*/_italic_)."""
+    return re.sub(r"([_*`\[])", r"\\\1", text or "")
+
+def kind_label(sess: Dict, kind: str) -> str:
+    if kind == "hlall":
+        return "highlights"
+    if kind.startswith("hl"):
+        h = _highlight_for_kind(sess, kind)
+        return f"highlight '{md_safe(h.title)}'" if h else "highlight"
+    return {"stories": "stories", "recent": "recent", "spots": "spotlights"}.get(kind, kind)
+
+def make_session(chat_id: int, username: str, stories: List[SnapContent],
+                 spots: List[SnapContent], highlights: List[Highlight]) -> Dict:
+    return {
+        "username":   username,
+        "stories":    stories,
+        "recent":     SnapchatDownloader.filter_recent(stories),
+        "spotlights": spots,
+        "highlights": highlights,
+        "chat_id":    chat_id,
+    }
 
 async def _edit(target, text: str, markup=None):
     kw = dict(text=text, parse_mode="Markdown", reply_markup=markup)
@@ -625,40 +1021,60 @@ async def send_media_file(
 ) -> bool:
     """
     Send media using the correct Telegram method:
-      • Videos (mp4/webm/…) → reply_video  — native playback, gallery saves correctly
-      • Images              → reply_photo  — native display
+      • Videos (mp4/webm/…) → reply_document — keeps filename everywhere
+      • Images              → reply_document — raw file, preserves filename
       • Unknown / other     → reply_document — raw file, always preserves filename
 
-    Using reply_video for mp4 is critical: Telegram natively embeds the filename
-    in the video message so that "Save to Gallery" on both Android and iOS stores
-    the file with the correct name and format.
+    IMPORTANT: the Telegram Bot API strips the filename from video messages
+    (reply_video). Result: "Save to Gallery" / 3-dot download renames the file
+    to video_<date>.mp4 and on mobile long-press there is no reliable Download
+    option. Documents ALWAYS carry their filename — web download, Android and
+    iOS all save exactly as username_…_date.ext, and long-press always offers
+    Save/Download.
 
-    Falls back to reply_document automatically if the native send fails
-    (e.g. file too large for inline video, codec unsupported, etc.)
+    reply_video is kept ONLY as an automatic fallback if the document send fails.
     """
     buf = io.BytesIO(data)
     buf.name = filename   # Telegram reads .name for the filename
 
     if ext in _VIDEO_EXTS:
-        # Try native video first — this is what preserves gallery filename
+        # Primary: document with content-type detection DISABLED.
+        # Without this flag Telegram auto-embeds mp4 docs as playable media and
+        # mobile "Save to Gallery" renames them. As a strict file card the
+        # 3-dot / Save flow ALWAYS stores the exact username_date filename.
         result = await safe_send(
-            message.reply_video,
-            video=buf,
+            message.reply_document,
+            document=buf,
             filename=filename,
-            caption=caption,
-            supports_streaming=True,
+            caption=f"{caption}\n📎 {filename}",
+            disable_content_type_detection=True,
             write_timeout=120,
             read_timeout=120,
         )
         if result:
             return True
-        # Fallback: send as document (filename still correct, just no inline play)
+        # Fallback 1: normal embedded document (playable, name usually kept)
         buf.seek(0)
         result = await safe_send(
             message.reply_document,
             document=buf,
             filename=filename,
-            caption=caption + "\n_(sent as file — tap to download)_",
+            caption=f"{caption}\n📎 {filename}",
+            write_timeout=120,
+            read_timeout=120,
+        )
+        if result:
+            return True
+        # Fallback 2: native video message (inline playback, but no filename)
+        buf.seek(0)
+        result = await safe_send(
+            message.reply_video,
+            video=buf,
+            filename=filename,
+            caption=caption + "\n_(sent as video — filename not guaranteed)_",
+            supports_streaming=True,
+            write_timeout=120,
+            read_timeout=120,
         )
         return result is not None
 
@@ -690,17 +1106,27 @@ async def show_main_menu(target, username: str, sess: Dict):
     s  = len(sess["stories"])
     r  = len(sess["recent"])
     sp = len(sess["spotlights"])
+    hls = sess.get("highlights") or []
+    hn  = sum(len(h.items) for h in hls)
     chat_id = sess["chat_id"]
-    tracked = f"{chat_id}:{username}" in user_tracks
+    track   = user_tracks.get(f"{chat_id}:{username}")
+    auto    = bool(track and getattr(track, "auto_send", False))
 
+    if not track:
+        status = "🔕 _Auto-notify off_"
+    elif auto:
+        status = "🔔 *Auto-notify ON*  •  📨 *Auto-send ON*"
+    else:
+        status = "🔔 *Auto-notify ON*  •  _auto-send off_"
     text = (
         f"👻 *@{username}*\n"
         f"{'─' * 28}\n"
         f"📖 Stories        →  `{s}`\n"
         f"🕐 Recent 24h    →  `{r}`\n"
         f"🔥 Spotlights     →  `{sp}`\n"
+        f"⭐ Highlights     →  `{len(hls)}`  ({hn} snap{'s' if hn != 1 else ''})\n"
         f"{'─' * 28}\n"
-        f"{'🔔 *Auto-notify ON*' if tracked else '🔕 _Auto-notify off_'}"
+        f"{status}"
     )
     kbd = [
         [
@@ -709,6 +1135,7 @@ async def show_main_menu(target, username: str, sess: Dict):
         ],
         [
             InlineKeyboardButton(f"🔥 Spotlights ({sp})", callback_data=cb("menu", username, "spots", 1, "all")),
+            InlineKeyboardButton(f"⭐ Highlights ({len(hls)})", callback_data=cb("hls", username, 1)),
         ],
         [
             InlineKeyboardButton("📥 Download ALL",   callback_data=cb("dlall", username, "all", "all")),
@@ -719,22 +1146,70 @@ async def show_main_menu(target, username: str, sess: Dict):
             InlineKeyboardButton("🎥 Videos Only",  callback_data=cb("dlall", username, "all", "vid")),
         ],
         [
-            InlineKeyboardButton("🔔 Track" if not tracked else "🔕 Untrack",
+            InlineKeyboardButton("🔔 Track" if not track else "🔕 Untrack",
                                  callback_data=cb("toggletrack", username)),
             InlineKeyboardButton("🔄 Refresh",      callback_data=cb("refresh", username)),
         ],
-        [InlineKeyboardButton("🔍 New Search", callback_data=cb("newsearch"))],
     ]
+    if track:
+        kbd.append([InlineKeyboardButton(
+            "📨 Auto-send: ON  (tap to turn off)" if auto else "📨 Auto-send new stories: OFF",
+            callback_data=cb("toggleauto", username))])
+    kbd.append([InlineKeyboardButton("🔍 New Search", callback_data=cb("newsearch"))])
     await _edit(target, text, InlineKeyboardMarkup(kbd))
+
+
+async def show_highlights_menu(query, username: str, sess: Dict, page: int):
+    hls = sess.get("highlights") or []
+    if not hls:
+        await _edit(query, f"❌ @{md_escape(username)} has no saved highlights.",
+                    InlineKeyboardMarkup([[InlineKeyboardButton(
+                        "🔙 Back", callback_data=cb("back", username))]]))
+        return
+
+    total_pages = max(1, math.ceil(len(hls) / ITEMS_PER_PAGE))
+    page  = max(1, min(page, total_pages))
+    start = (page - 1) * ITEMS_PER_PAGE
+    total_snaps = sum(len(h.items) for h in hls)
+
+    text = (f"⭐ *Highlights — @{username}*\n"
+            f"{len(hls)} highlights  •  {total_snaps} snaps  •  Page {page}/{total_pages}\n\n"
+            "_Tap a highlight to browse or download it_")
+    kbd = []
+    for i, h in enumerate(hls[start: start + ITEMS_PER_PAGE], start):
+        title = h.title if len(h.title) <= 22 else h.title[:21] + "…"
+        dt    = datetime.fromtimestamp(h.timestamp).strftime("%Y-%m-%d")
+        kbd.append([InlineKeyboardButton(
+            f"⭐ {title}  •  {len(h.items)} snap{'s' if len(h.items) != 1 else ''}  •  {dt}",
+            callback_data=cb("menu", username, f"hl{i}", 1, "all"),
+        )])
+
+    nav = []
+    if page > 1:
+        nav.append(InlineKeyboardButton("◀️", callback_data=cb("hls", username, page - 1)))
+    nav.append(InlineKeyboardButton(f" {page}/{total_pages} ", callback_data=cb("noop")))
+    if page < total_pages:
+        nav.append(InlineKeyboardButton("▶️", callback_data=cb("hls", username, page + 1)))
+    kbd.append(nav)
+    kbd.append([
+        InlineKeyboardButton(f"📥 Download ALL {total_snaps}",
+                             callback_data=cb("dlall", username, "hlall", "all")),
+        InlineKeyboardButton("🗜️ ZIP All", callback_data=cb("zip", username, "hlall", "all")),
+    ])
+    kbd.append([InlineKeyboardButton("🔙 Back", callback_data=cb("back", username))])
+    await _edit(query, text, InlineKeyboardMarkup(kbd))
 
 
 async def show_list_menu(query, username: str, sess: Dict,
                          kind: str, page: int, ftype: str):
+    is_hl    = kind.startswith("hl")
+    back_btn = InlineKeyboardButton(
+        "🔙 Back", callback_data=cb("hls", username, 1) if is_hl else cb("back", username))
     pool = filter_items(pool_for_kind(sess, kind), ftype)
     if not pool:
-        label_map = {"stories": "stories", "recent": "recent stories", "spots": "spotlights"}
-        await _edit(query, f"❌ No {label_map.get(kind, kind)} found"
-                    + (" for this filter." if ftype != "all" else "."))
+        await _edit(query, f"❌ No {kind_label(sess, kind)} found"
+                    + (" for this filter." if ftype != "all" else "."),
+                    InlineKeyboardMarkup([[back_btn]]))
         return
 
     total_pages = max(1, math.ceil(len(pool) / ITEMS_PER_PAGE))
@@ -742,12 +1217,17 @@ async def show_list_menu(query, username: str, sess: Dict,
     start       = (page - 1) * ITEMS_PER_PAGE
     page_items  = pool[start: start + ITEMS_PER_PAGE]
 
-    icons = {"stories": "📖", "recent": "🕐", "spots": "🔥"}
-    label = {"stories": "Stories", "recent": "Recent", "spots": "Spotlights"}[kind]
+    if is_hl:
+        h     = _highlight_for_kind(sess, kind)
+        icon  = "⭐"
+        label = f"Highlight: {md_safe(h.title)}" if h else "Highlights"
+    else:
+        icon  = {"stories": "📖", "recent": "🕐", "spots": "🔥"}[kind]
+        label = {"stories": "Stories", "recent": "Recent", "spots": "Spotlights"}[kind]
     flabel = {"all": "All", "img": "🖼️ Images", "vid": "🎥 Videos"}[ftype]
 
     text = (
-        f"{icons[kind]} *{label} — @{username}*\n"
+        f"{icon} *{label} — @{username}*\n"
         f"Filter: {flabel}  •  {len(pool)} items  •  Page {page}/{total_pages}"
     )
 
@@ -786,7 +1266,7 @@ async def show_list_menu(query, username: str, sess: Dict,
         InlineKeyboardButton("🗜️ ZIP All",
                              callback_data=cb("zip",   username, kind, ftype)),
     ])
-    kbd.append([InlineKeyboardButton("🔙 Back", callback_data=cb("back", username))])
+    kbd.append([back_btn])
 
     await _edit(query, text, InlineKeyboardMarkup(kbd))
 
@@ -877,7 +1357,7 @@ async def download_all_and_send(query, items: List[SnapContent],
         f"📦 Total:    `{total}`\n"
         f"✅ Sent:     `{done}`\n"
         f"❌ Failed:   `{failed}`\n"
-        f"👤 User:    @{username}",
+        f"👤 User:    @{md_escape(username)}",
         parse_mode="Markdown",
     )
 
@@ -906,11 +1386,20 @@ async def zip_and_send(query, items: List[SnapContent],
         zlabel = f"part{z+1}of{num_zips}" if num_zips > 1 else "all"
 
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            used_names = set()
             for item in chunk:
                 result_tuple = await asyncio.to_thread(dl.download_file, item)
                 if result_tuple:
                     data, ext = result_tuple
-                    zf.writestr(make_filename(item, ext), data)
+                    fname = make_filename(item, ext)
+                    # keep username_date format unique inside the archive
+                    stem, dot, suffix = fname.rpartition(".")
+                    n = 2
+                    while fname in used_names:
+                        fname = f"{stem}_{n}.{suffix}"
+                        n += 1
+                    used_names.add(fname)
+                    zf.writestr(fname, data)
                     added += 1
                 else:
                     failed += 1
@@ -919,8 +1408,9 @@ async def zip_and_send(query, items: List[SnapContent],
             continue
 
         buf.seek(0)
+        safe_label = re.sub(r"[^\w.-]+", "_", label).strip("_")[:40] or "items"
         fname = (
-            f"{username}_{label.replace(' ', '_')}"
+            f"{username}_{safe_label}"
             f"_{zlabel}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
         )
         cap = (
@@ -937,7 +1427,7 @@ async def zip_and_send(query, items: List[SnapContent],
     await query.edit_message_text(
         f"✅ *ZIP complete!*\n\n"
         f"📦 {total} files  •  {num_zips} archive(s) sent\n"
-        f"👤 @{username}",
+        f"👤 @{md_escape(username)}",
         parse_mode="Markdown",
     )
 
@@ -956,11 +1446,18 @@ Just send a username — full menu with pagination, filters
 `/recent user`  — last 24h stories only
 `/spot user`    — spotlights only
 `/zip user`     — ZIP everything
+⭐ Saved highlights: tap *Highlights* in the menu
 ━━━━━━━━━━━━━━━━━━━━━━━
 🔔 *TRACKING*
 `/track user`   — notify on new stories
+`/autosend user` — also send new stories
+                  straight to this chat (toggle)
 `/untrack user` — stop tracking
 `/mytracks`     — list tracked users
+`/export`       — export tracked users as JSON file
+`/import`       — import: attach the JSON/txt file,
+                  or `/import user1 user2 …`
+`/testnotify`   — send a test notification now
 ━━━━━━━━━━━━━━━━━━━━━━━
 📊 *INFO*
 `/stats`    — download statistics
@@ -1029,11 +1526,12 @@ async def _parse_cmd_username(update: Update, cmd: str) -> Optional[str]:
     return parts[1].strip().lstrip("@").lower()
 
 async def _fetch_for_cmd(update: Update, username: str):
+    """→ (stories, spotlights, highlight snaps)"""
     msg = await update.message.reply_text(f"🔍 Fetching @{username}…")
     dl  = SnapchatDownloader()
-    s, sp = await asyncio.to_thread(dl.get_all, username)
+    s, sp, hls = await asyncio.to_thread(dl.get_full, username)
     await msg.delete()
-    return s, sp
+    return s, sp, [c for h in hls for c in h.items]
 
 # ── Helper: send items using a progress message ─────────────
 async def _quick_send(update: Update, items: List[SnapContent],
@@ -1088,15 +1586,15 @@ async def _quick_send(update: Update, items: List[SnapContent],
     _save_data()
     cancel_flags.pop(chat_id, None)
     await prog.edit_text(
-        f"✅ *Done!*  {done}/{total} sent  •  @{username}",
+        f"✅ *Done!*  {done}/{total} sent  •  @{md_escape(username)}",
         parse_mode="Markdown",
     )
 
 async def quick_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = await _parse_cmd_username(update, "dl")
     if not u: return
-    stories, spots = await _fetch_for_cmd(update, u)
-    items = (stories or []) + (spots or [])
+    stories, spots, hl_items = await _fetch_for_cmd(update, u)
+    items = stories + spots + hl_items
     if not items:
         await update.message.reply_text(f"❌ No content for @{u}")
         return
@@ -1106,7 +1604,7 @@ async def quick_dl(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def quick_recent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = await _parse_cmd_username(update, "recent")
     if not u: return
-    stories, _ = await _fetch_for_cmd(update, u)
+    stories, _, _ = await _fetch_for_cmd(update, u)
     recent = SnapchatDownloader.filter_recent(stories or [])
     if not recent:
         await update.message.reply_text(f"❌ No recent stories for @{u}")
@@ -1116,7 +1614,7 @@ async def quick_recent(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def quick_spot(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = await _parse_cmd_username(update, "spot")
     if not u: return
-    _, spots = await _fetch_for_cmd(update, u)
+    _, spots, _ = await _fetch_for_cmd(update, u)
     if not spots:
         await update.message.reply_text(f"❌ No spotlights for @{u}")
         return
@@ -1125,8 +1623,8 @@ async def quick_spot(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def quick_zip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = await _parse_cmd_username(update, "zip")
     if not u: return
-    stories, spots = await _fetch_for_cmd(update, u)
-    items = (stories or []) + (spots or [])
+    stories, spots, hl_items = await _fetch_for_cmd(update, u)
+    items = stories + spots + hl_items
     if not items:
         await update.message.reply_text(f"❌ No content for @{u}")
         return
@@ -1163,8 +1661,9 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _save_data()
     await msg.edit_text(
         f"🔔 *Now tracking @{u}!*\n"
-        f"You'll be notified when new stories appear.\n\n"
-        f"Stop with: /untrack {u}",
+        f"You'll be notified when new stories appear.\n"
+        f"Get them sent automatically: /autosend {md_escape(u)}\n\n"
+        f"Stop with: /untrack {md_escape(u)}",
         parse_mode="Markdown",
     )
 
@@ -1179,23 +1678,242 @@ async def untrack_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(f"❌ Not tracking @{u}")
 
-async def mytracks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    mine = [t for k, t in user_tracks.items() if t.chat_id == chat_id]
+def render_mytracks(chat_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
+    mine = [t for t in user_tracks.values() if t.chat_id == chat_id]
     if not mine:
-        await update.message.reply_text("📭 No tracked users.\nUse /track username")
-        return
-    lines = ["🔔 *Tracked Users:*\n"]
+        return "📭 No tracked users.\nUse /track username", None
+    lines = ["🔔 *Tracked Users:*", "_📨 = new stories are auto-sent here_\n"]
     kbd   = []
     for t in mine:
-        lines.append(f"• @{t.username}  _(checked {human_age(int(t.last_check))})_")
+        auto = getattr(t, "auto_send", False)
+        lines.append(f"• @{md_escape(t.username)}{'  📨' if auto else ''}  "
+                     f"_(checked {human_age(int(t.last_check))})_")
         kbd.append([
             InlineKeyboardButton(f"📥 @{t.username}", callback_data=cb("reopen", t.username)),
-            InlineKeyboardButton("🗑️ Remove",         callback_data=cb("removetrack", t.username)),
+            InlineKeyboardButton("📨 ON" if auto else "📨 OFF",
+                                 callback_data=cb("autotrack", t.username)),
+            InlineKeyboardButton("🗑️", callback_data=cb("removetrack", t.username)),
         ])
+    return "\n".join(lines), InlineKeyboardMarkup(kbd)
+
+async def mytracks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text, markup = render_mytracks(update.effective_chat.id)
+    await update.message.reply_text(text, parse_mode="Markdown", reply_markup=markup)
+
+async def _start_tracking(chat_id: int, username: str, auto_send: bool = False,
+                          stories: Optional[List[SnapContent]] = None) -> Optional[UserTrack]:
+    """Track `username` for this chat with a story baseline (fetches if needed).
+    Returns None when the profile has no public content."""
+    if stories is None:
+        s, sp = await asyncio.to_thread(SnapchatDownloader().get_all, username)
+        if not s and not sp:
+            return None
+        stories = s
+    track = UserTrack(chat_id=chat_id, username=username, last_check=time.time(),
+                      last_story_time=stories[0].timestamp if stories else 0,
+                      auto_send=auto_send)
+    user_tracks[f"{chat_id}:{username}"] = track
+    _save_data()
+    return track
+
+async def autosend_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    u = await _parse_cmd_username(update, "autosend")
+    if not u: return
+    chat_id = update.effective_chat.id
+    track   = user_tracks.get(f"{chat_id}:{u}")
+    if track is None:
+        msg   = await update.message.reply_text(f"🔍 Checking @{u}…")
+        track = await _start_tracking(chat_id, u, auto_send=True)
+        if track is None:
+            await msg.edit_text(f"❌ @{u} has no public content.")
+            return
+        await msg.edit_text(
+            f"🔔📨 *Now tracking @{u} with auto-send ON*\n"
+            f"New stories will be sent straight to this chat "
+            f"(up to {AUTO_SEND_MAX} per alert).\n\n"
+            f"Turn off: /autosend {md_escape(u)}  •  Stop tracking: /untrack {md_escape(u)}",
+            parse_mode="Markdown")
+        return
+    track.auto_send = not getattr(track, "auto_send", False)
+    _save_data()
     await update.message.reply_text(
-        "\n".join(lines), parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(kbd),
+        f"📨 Auto-send for @{md_escape(u)}: *{'ON' if track.auto_send else 'OFF'}*\n"
+        + ("New stories will be sent straight to this chat."
+           if track.auto_send else "You'll still get a notification with an Open button."),
+        parse_mode="Markdown")
+
+# ── Export / Import tracked users ──────────────────────────
+MAX_IMPORT = 100
+
+def _parse_usernames_text(text: str) -> List[str]:
+    """Extract clean usernames from free-form text (newlines, spaces, commas)."""
+    out, seen = [], set()
+    for tok in re.split(r"[\s,;]+", text or ""):
+        u = tok.strip().lstrip("@").lower()
+        if len(u) >= 3 and re.fullmatch(r"[a-z0-9._-]+", u) and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+async def _process_track_import(chat_id: int, usernames: List[str], progress_cb=None):
+    """
+    Add usernames to tracking with a proper story baseline.
+    Returns (added, no_content, skipped):
+      added      — [(username, newest_story_ts)] successfully tracked
+      no_content — [username] profile has no public content (not added)
+      skipped    — [username] already tracked or fetch error
+    """
+    dl = SnapchatDownloader()
+    added, no_content, skipped = [], [], []
+    total = len(usernames)
+    for i, u in enumerate(usernames, 1):
+        key = f"{chat_id}:{u}"
+        if key in user_tracks:
+            skipped.append(u)
+        else:
+            try:
+                s, sp = await asyncio.to_thread(dl.get_all, u)
+                if s or sp:
+                    user_tracks[key] = UserTrack(
+                        chat_id=chat_id, username=u,
+                        last_check=time.time(),
+                        last_story_time=s[0].timestamp if s else int(time.time()),
+                    )
+                    added.append((u, s[0].timestamp if s else 0))
+                else:
+                    no_content.append(u)
+            except Exception as e:
+                logger.warning(f"Import @{u} failed: {e}")
+                skipped.append(u)
+        if progress_cb and (i % 5 == 0 or i == total):
+            try:
+                await progress_cb(
+                    f"📥 Importing… {i}/{total}\n"
+                    f"✅ {len(added)} added  •  🚫 {len(no_content)} none  •  "
+                    f"⏭️ {len(skipped)} skipped")
+            except Exception:
+                pass
+        await asyncio.sleep(0.3)
+    _save_data()
+    return added, no_content, skipped
+
+async def export_tracks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    mine = [t for t in user_tracks.values() if t.chat_id == chat_id]
+    if not mine:
+        await update.message.reply_text("📭 No tracked users to export.\nUse /track username")
+        return
+    payload = {
+        "type": "snapbot_tracks",
+        "version": 1,
+        "exported": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(mine),
+        "tracks": [{"username": t.username} for t in mine],
+    }
+    buf = io.BytesIO(json.dumps(payload, indent=2).encode("utf-8"))
+    fname = f"snapbot_tracks_{datetime.now():%Y%m%d_%H%M%S}.json"
+    buf.name = fname
+    await update.message.reply_document(
+        document=buf,
+        filename=fname,
+        caption=(f"📤 *Exported {len(mine)} tracked user(s)*\n"
+                 f"Attach this file to `/import` to restore."),
+        parse_mode="Markdown",
+    )
+
+async def import_tracks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    usernames: List[str] = []
+
+    doc = update.message.document
+    if doc is not None:
+        if (doc.file_size or 0) > 200_000:
+            await update.message.reply_text("❌ File too large (max 200 KB).")
+            return
+        tg_file = await doc.get_file()
+        raw = bytes(await tg_file.download_as_bytearray())
+        text = raw.decode("utf-8", "ignore")
+        parsed = None
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                lst = data.get("tracks") or data.get("users") or []
+            elif isinstance(data, list):
+                lst = data
+            else:
+                lst = []
+            names = [x.get("username") if isinstance(x, dict) else str(x) for x in lst]
+            parsed = "\n".join(names)
+        except json.JSONDecodeError:
+            parsed = text   # plain-text list, one username per line
+        usernames = _parse_usernames_text(parsed or "")
+    else:
+        usernames = _parse_usernames_text(" ".join(context.args or []))
+
+    if not usernames:
+        await update.message.reply_text(
+            "❌ No usernames found.\n\n"
+            "• Attach a `.json`/`.txt` file to `/import`, or\n"
+            "• `/import user1 user2 user3`"
+        )
+        return
+
+    if len(usernames) > MAX_IMPORT:
+        await update.message.reply_text(
+            f"⚠️ {len(usernames)} found — importing first {MAX_IMPORT}.")
+        usernames = usernames[:MAX_IMPORT]
+
+    prog = await update.message.reply_text(
+        f"📥 Importing {len(usernames)} user(s)…")
+    added, no_content, skipped = await _process_track_import(
+        chat_id, usernames,
+        progress_cb=lambda txt: prog.edit_text(txt),
+    )
+
+    lines = ["✅ *Import complete!*", ""]
+    if added:
+        lines.append(f"➕ Added & verified: `{len(added)}`")
+        for u, ts in added:
+            age = f"  _(last story {human_age(ts)})_" if ts else ""
+            lines.append(f"   • @{md_escape(u)}{age}")
+    if no_content:
+        lines.append(f"\n🚫 No public content (not added): `{len(no_content)}`")
+        lines.append("`" + " ".join("@" + u for u in no_content[:20]) + "`")
+    if skipped:
+        lines.append(f"\n⏭️ Skipped (already tracked / failed): `{len(skipped)}`")
+        lines.append("`" + " ".join("@" + u for u in skipped[:20]) + "`")
+    await prog.edit_text("\n".join(lines), parse_mode="Markdown")
+
+async def testnotify_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    app     = context.application
+    mine    = [t for t in user_tracks.values() if t.chat_id == chat_id]
+
+    # Send a real notification-style message so they see exactly what it looks like
+    uname = mine[0].username if mine else None
+    kbd = (InlineKeyboardMarkup([[
+        InlineKeyboardButton(f"📥 Open @{uname}", callback_data=cb("reopen", uname))
+    ]]) if uname else None)
+    await update.message.reply_text(
+        f"🔔 *TEST NOTIFICATION*\n"
+        f"@{uname or 'example_user'} posted 1 new story!\n\n"
+        f"Real notifications look exactly like this 👆",
+        parse_mode="Markdown",
+        reply_markup=kbd,
+    )
+
+    jq = app.job_queue
+    mode = ("✅ JobQueue" if jq is not None else "⚠️ fallback loop") + \
+           f" every {TRACK_INTERVAL}s"
+    await update.message.reply_text(
+        "🧪 *Diagnostics*\n"
+        f"• Scheduler: `{mode}`\n"
+        f"• Bot process: `{app.running}`\n"
+        f"• Your tracked users: `{len(mine)}`\n\n"
+        "If you received the TEST message above, delivery works.\n"
+        "You'll get a real one when a tracked user posts a NEW story "
+        "(checked every 5 min).",
+        parse_mode="Markdown",
     )
 
 # ─────────────────────────────────────────────────────────────
@@ -1212,12 +1930,12 @@ async def handle_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         dl = SnapchatDownloader()
-        stories, spots = await asyncio.to_thread(dl.get_all, username)
+        stories, spots, highlights = await asyncio.to_thread(dl.get_full, username)
     except Exception as e:
         await msg.edit_text(f"❌ Error: {str(e)[:100]}")
         return
 
-    if not stories and not spots:
+    if not stories and not spots and not highlights:
         await msg.edit_text(
             f"❌ No public content for *@{username}*\n\n"
             "• Check the username is correct\n"
@@ -1227,17 +1945,10 @@ async def handle_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    recent = SnapchatDownloader.filter_recent(stories)
     add_history(chat_id, username)
     _save_data()
 
-    sess = {
-        "username":   username,
-        "stories":    stories,
-        "recent":     recent,
-        "spotlights": spots,
-        "chat_id":    chat_id,
-    }
+    sess = make_session(chat_id, username, stories, spots, highlights)
     user_sessions[chat_id] = sess
     await show_main_menu(msg, username, sess)
 
@@ -1302,15 +2013,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username = parts[1]
         await query.edit_message_text(f"🔍 Loading @{username}…")
         dl = SnapchatDownloader()
-        stories, spots = await asyncio.to_thread(dl.get_all, username)
-        if not stories and not spots:
+        stories, spots, highlights = await asyncio.to_thread(dl.get_full, username)
+        if not stories and not spots and not highlights:
             await query.edit_message_text(f"❌ No content for @{username}")
             return
-        recent = SnapchatDownloader.filter_recent(stories)
-        sess = {
-            "username": username, "stories": stories,
-            "recent": recent, "spotlights": spots, "chat_id": chat_id,
-        }
+        sess = make_session(chat_id, username, stories, spots, highlights)
         user_sessions[chat_id] = sess
         add_history(chat_id, username)
         _save_data()
@@ -1322,15 +2029,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username = parts[1]
         await query.edit_message_text(f"🔄 Refreshing @{username}…")
         dl = SnapchatDownloader()
-        stories, spots = await asyncio.to_thread(dl.get_all, username)
-        if not stories and not spots:
+        stories, spots, highlights = await asyncio.to_thread(dl.get_full, username)
+        if not stories and not spots and not highlights:
             await query.edit_message_text(f"❌ No content for @{username}")
             return
-        recent = SnapchatDownloader.filter_recent(stories)
-        sess = {
-            "username": username, "stories": stories,
-            "recent": recent, "spotlights": spots, "chat_id": chat_id,
-        }
+        sess = make_session(chat_id, username, stories, spots, highlights)
         user_sessions[chat_id] = sess
         await show_main_menu(query, username, sess)
         return
@@ -1361,17 +2064,36 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("🔕 Untracked!", show_alert=False)
         else:
             s = get_sess(username)
-            stories = s["stories"] if s else []
-            user_tracks[track_key] = UserTrack(
-                chat_id=chat_id, username=username,
-                last_check=time.time(),
-                last_story_time=stories[0].timestamp if stories else 0,
-            )
-            _save_data()
+            await _start_tracking(chat_id, username,
+                                  stories=s["stories"] if s else [])
             await query.answer("🔔 Tracking!", show_alert=False)
         s = get_sess(username)
         if s:
             await show_main_menu(query, username, s)
+        return
+
+    # ── Toggle auto-send (profile menu) ──────────────────
+    if action == "toggleauto" and len(parts) > 1:
+        username = parts[1]
+        track    = user_tracks.get(f"{chat_id}:{username}")
+        if track is None:
+            await query.answer("Track this user first.", show_alert=True)
+            return
+        track.auto_send = not getattr(track, "auto_send", False)
+        _save_data()
+        s = get_sess(username)
+        if s:
+            await show_main_menu(query, username, s)
+        return
+
+    # ── Toggle auto-send (/mytracks list) ────────────────
+    if action == "autotrack" and len(parts) > 1:
+        track = user_tracks.get(f"{chat_id}:{parts[1]}")
+        if track is not None:
+            track.auto_send = not getattr(track, "auto_send", False)
+            _save_data()
+        text, markup = render_mytracks(chat_id)
+        await query.edit_message_text(text, parse_mode="Markdown", reply_markup=markup)
         return
 
     # ── Remove track from /mytracks inline ───────────────
@@ -1380,6 +2102,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_tracks.pop(f"{chat_id}:{username}", None)
         _save_data()
         await query.edit_message_text(f"🗑️ Removed tracking for @{username}")
+        return
+
+    # ── Saved highlights list ────────────────────────────
+    if action == "hls" and len(parts) >= 3:
+        username = parts[1]
+        s = get_sess(username)
+        if not s:
+            await query.edit_message_text("⚠️ Session expired. Send username again.")
+            return
+        await show_highlights_menu(query, username, s, int(parts[2]))
         return
 
     # ── Paginated list menu ──────────────────────────────
@@ -1437,11 +2169,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if kind == "all":
-            items = s["stories"] + s["spotlights"]
+            items = everything(s)
             label = "items"
         else:
             items = pool_for_kind(s, kind)
-            label = kind
+            label = kind_label(s, kind)
 
         items = filter_items(items, ftype)
         if ftype != "all":
@@ -1457,8 +2189,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not s:
             await query.edit_message_text("⚠️ Session expired.")
             return
-        items = s["stories"] + s["spotlights"]
-        await zip_and_send(query, items, username, "all", chat_id)
+        await zip_and_send(query, everything(s), username, "all", chat_id)
         return
 
     # ── ZIP specific kind/filter ─────────────────────────
@@ -1471,7 +2202,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("⚠️ Session expired.")
             return
         items = filter_items(pool_for_kind(s, kind), ftype)
-        await zip_and_send(query, items, username, kind, chat_id)
+        await zip_and_send(query, items, username, kind_label(s, kind), chat_id)
         return
 
     logger.warning(f"Unhandled callback: {query.data!r}")
@@ -1480,8 +2211,46 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ─────────────────────────────────────────────────────────────
 # AUTO-NOTIFICATION JOB
 # ─────────────────────────────────────────────────────────────
+class _ChatSender:
+    """Gives a bare chat the Message.reply_* methods that send_media_file calls."""
+    def __init__(self, bot, chat_id: int):
+        self.bot, self.chat_id = bot, chat_id
+
+    async def reply_document(self, **kw):
+        return await self.bot.send_document(chat_id=self.chat_id, **kw)
+
+    async def reply_video(self, **kw):
+        return await self.bot.send_video(chat_id=self.chat_id, **kw)
+
+
+async def auto_send_new(bot, key: str, track: UserTrack,
+                        new_items: List[SnapContent]) -> int:
+    """Send a tracked user's new snaps to the tracking chat, oldest first
+    (at most AUTO_SEND_MAX). Stops early if auto-send is switched off."""
+    dl     = SnapchatDownloader()
+    target = _ChatSender(bot, track.chat_id)
+    batch  = sorted(new_items, key=lambda x: x.timestamp)[:AUTO_SEND_MAX]
+    sent   = 0
+    for i, item in enumerate(batch, 1):
+        current = user_tracks.get(key)
+        if current is None or not getattr(current, "auto_send", False):
+            break
+        result = await asyncio.to_thread(dl.download_file, item)
+        if result:
+            data, ext = result
+            icon = "🎥" if ext in _VIDEO_EXTS else "🖼️"
+            cap  = (f"{icon} {i}/{len(batch)}  •  @{track.username}  •  "
+                    f"{datetime.fromtimestamp(item.timestamp):%Y-%m-%d %H:%M}")
+            if await send_media_file(target, data, make_filename(item, ext), ext, cap):
+                sent += 1
+        await asyncio.sleep(SEND_DELAY)
+    record_dl(track.chat_id, sent)
+    return sent
+
+
 async def check_new_stories(context: ContextTypes.DEFAULT_TYPE):
     if not user_tracks:
+        logger.info("Track check: no users tracked")
         return
     dl      = SnapchatDownloader()
     changed = False
@@ -1492,9 +2261,26 @@ async def check_new_stories(context: ContextTypes.DEFAULT_TYPE):
             track.last_check = time.time()
             changed = True
 
+            if track.last_story_time == 0:
+                # First check after tracking started — record a baseline
+                # so existing stories don't trigger a false notification.
+                if stories:
+                    track.last_story_time = stories[0].timestamp
+                continue
+
             if stories and stories[0].timestamp > track.last_story_time:
-                new_count = sum(1 for s in stories if s.timestamp > track.last_story_time)
+                new_items = [s for s in stories if s.timestamp > track.last_story_time]
+                new_count = len(new_items)
+                # Move the baseline first, so a failed send is never repeated
                 track.last_story_time = stories[0].timestamp
+                auto = getattr(track, "auto_send", False)
+                if not auto:
+                    footer = "Tap below to browse & download 👇"
+                elif new_count <= AUTO_SEND_MAX:
+                    footer = "📨 Sending them here now…"
+                else:
+                    footer = (f"📨 Sending the first {AUTO_SEND_MAX} here now — "
+                              "tap below for the rest 👇")
                 kbd = InlineKeyboardMarkup([[
                     InlineKeyboardButton(
                         f"📥 Open @{track.username}",
@@ -1506,16 +2292,60 @@ async def check_new_stories(context: ContextTypes.DEFAULT_TYPE):
                     text=(
                         f"🔔 *@{track.username}* posted "
                         f"{new_count} new stor{'ies' if new_count > 1 else 'y'}!\n\n"
-                        "Tap below to browse & download 👇"
+                        f"{footer}"
                     ),
                     parse_mode="Markdown",
                     reply_markup=kbd,
                 )
+                logger.info(f"NOTIFICATION sent: @{track.username} "
+                            f"{new_count} new → chat {track.chat_id}")
+                if auto:
+                    sent = await auto_send_new(context.bot, key, track, new_items)
+                    logger.info(f"AUTO-SEND: @{track.username} {sent}/"
+                                f"{min(new_count, AUTO_SEND_MAX)} → chat {track.chat_id}")
         except Exception as e:
             logger.error(f"Track check error ({track.username}): {e}")
 
     if changed:
         _save_data()
+
+
+async def _run_tracking_check(app) -> None:
+    from types import SimpleNamespace
+    await check_new_stories(SimpleNamespace(bot=app.bot))
+
+
+async def _fallback_tracking_loop(app) -> None:
+    """Works even without APScheduler — pure asyncio loop."""
+    await asyncio.sleep(FIRST_TRACK_CHECK)
+    while True:
+        try:
+            await _run_tracking_check(app)
+        except Exception as e:
+            logger.error(f"Fallback tracking loop error: {e}")
+        await asyncio.sleep(TRACK_INTERVAL)
+
+
+_track_task = None
+
+async def _post_init(app):
+    global _track_task
+    if app.job_queue is not None:
+        app.job_queue.run_repeating(
+            check_new_stories, interval=TRACK_INTERVAL, first=FIRST_TRACK_CHECK)
+        logger.info(f"🔔 Tracking ACTIVE via JobQueue (every {TRACK_INTERVAL}s)")
+    else:
+        _track_task = app.create_task(_fallback_tracking_loop(app))
+        logger.warning(
+            f"🔔 Tracking ACTIVE via fallback loop (every {TRACK_INTERVAL}s) — "
+            f"install 'APScheduler' for the native scheduler")
+    logger.info(f"🔔 First notification check in {FIRST_TRACK_CHECK}s • "
+                f"{len(user_tracks)} user(s) tracked")
+
+
+async def _post_stop(app):
+    if _track_task is not None:
+        _track_task.cancel()
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1535,7 +2365,26 @@ def main():
     print("║  ✅  Notification → inline button → direct download      ║")
     print("╚" + "═" * 60 + "╝")
 
-    app = Application.builder().token(TOKEN).build()
+    _apply_ptb_updater_slots_compat()
+    builder = (
+        Application.builder()
+        .token(TOKEN)
+        .connect_timeout(TELEGRAM_CONNECT_TIMEOUT)
+        .read_timeout(TELEGRAM_READ_TIMEOUT)
+        .write_timeout(TELEGRAM_WRITE_TIMEOUT)
+        .pool_timeout(TELEGRAM_POOL_TIMEOUT)
+        .get_updates_connect_timeout(TELEGRAM_CONNECT_TIMEOUT)
+        .get_updates_read_timeout(TELEGRAM_READ_TIMEOUT)
+        .get_updates_write_timeout(TELEGRAM_WRITE_TIMEOUT)
+        .get_updates_pool_timeout(TELEGRAM_POOL_TIMEOUT)
+    )
+    builder = builder.post_init(_post_init).post_stop(_post_stop)
+    if TELEGRAM_PROXY_URL:
+        builder = builder.proxy(TELEGRAM_PROXY_URL).get_updates_proxy(TELEGRAM_PROXY_URL)
+        logger.info("Telegram proxy enabled via TELEGRAM_PROXY_URL")
+    else:
+        logger.info("No TELEGRAM_PROXY_URL set; using direct Telegram connection")
+    app = builder.build()
 
     app.add_handler(CommandHandler("start",    start))
     app.add_handler(CommandHandler("help",     help_command))
@@ -1545,18 +2394,22 @@ def main():
     app.add_handler(CommandHandler("spot",     quick_spot))
     app.add_handler(CommandHandler("zip",      quick_zip))
     app.add_handler(CommandHandler("track",    track_command))
+    app.add_handler(CommandHandler("autosend", autosend_command))
     app.add_handler(CommandHandler("untrack",  untrack_command))
     app.add_handler(CommandHandler("mytracks", mytracks_command))
+    app.add_handler(CommandHandler("export",   export_tracks_command))
+    app.add_handler(CommandHandler("import",   import_tracks_command))
+    app.add_handler(CommandHandler("testnotify", testnotify_command))
     app.add_handler(CommandHandler("stats",    stats_command))
     app.add_handler(CommandHandler("history",  history_command))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_username))
 
-    if app.job_queue:
-        app.job_queue.run_repeating(check_new_stories, interval=TRACK_INTERVAL, first=20)
-    else:
-        logger.warning("Install python-telegram-bot[job-queue] for tracking support.")
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
 
     print("\n🟢  Bot is running — press Ctrl+C to stop\n")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
