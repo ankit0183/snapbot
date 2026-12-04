@@ -137,6 +137,7 @@ class UserTrack:
     last_check:      float
     last_story_time: int = 0
     auto_send:       bool = False  # send new snaps straight to the chat
+    hl_seen:         Optional[List[str]] = None   # highlight media already known (None = no baseline yet)
 
 @dataclass
 class BotStats:
@@ -185,6 +186,9 @@ _db:          Dict                  = _load_data()
 user_tracks:  Dict[str, UserTrack]  = _db.setdefault("tracks",  {})
 bot_stats:    BotStats              = _db.setdefault("stats",   BotStats())
 user_history: Dict[int, List[str]]  = _db.setdefault("history", {})
+# "<chat_id>:<username>" → media keys this chat already received (for "🆕 Only new")
+downloaded:   Dict[str, List[str]]  = _db.setdefault("downloaded", {})
+MAX_REMEMBERED = 5000   # per chat+user / per tracked highlight baseline
 
 user_sessions: Dict[int, Dict] = {}
 cancel_flags:  Dict[int, bool] = {}
@@ -653,6 +657,38 @@ class SnapchatDownloader:
                     _add(m.get(key, ""))
         return out
 
+    # ── Best-quality CDN renditions ─────────────────────────────────────────
+    # Snapchat CDN URLs look like  …/<mediaId>.<rendition>.IRZXSOY?mo=…
+    # ".IRZXSOY" makes the CDN decrypt the file. Measured renditions:
+    #   images : 1023 = full resolution (e.g. 1242×2208)  ·  400 = 720×1280 (highlights)
+    #   videos : 27 = 540p spotlight  ·  1034/1322 = 480p  — stories only exist at 480p,
+    #            so videos keep the page's own rendition (already the best one).
+    # Profile photos go through an image proxy  …/aps/bolt/<base64 url>._RS0,90_FMjpeg
+    # whose base64 part is the original full-size photo.
+    _CDN_MEDIA_RE  = re.compile(r"^(https://[^?#]+/[A-Za-z0-9_-]{15,})\.(\d+)(\.[A-Z]{4,})(?:\?.*)?$")
+    _BOLT_PROXY_RE = re.compile(r"/aps/bolt/([A-Za-z0-9_\-=]+)\._")
+
+    @classmethod
+    def hq_urls(cls, url: str, media_type: int) -> List[str]:
+        """Download candidates, best quality first, ending with the original URL."""
+        out: List[str] = []
+        m = cls._BOLT_PROXY_RE.search(url)
+        if m:
+            b64 = m.group(1)
+            try:
+                inner = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
+            except (ValueError, UnicodeDecodeError):
+                inner = ""
+            if inner.startswith("https://"):
+                out.append(inner)
+            out.append(re.sub(r"_RS0,\d+_", "_RS0,1080_", url))
+        elif media_type == 0:
+            m = cls._CDN_MEDIA_RE.match(url)
+            if m and m.group(2) != "1023":
+                out.append(f"{m.group(1)}.1023{m.group(3)}")
+        out.append(url)
+        return list(dict.fromkeys(out))
+
     # ── Higher-quality URL variants for one URL ─────────────────────────────
     @staticmethod
     def _quality_variants(url: str) -> List[str]:
@@ -893,7 +929,8 @@ class SnapchatDownloader:
         # 3) derived quality-marker variants ("/low/"→"/high/" etc.)
         #    → accepted ONLY if they return MORE bytes than current best
         alts = list(getattr(content, "alt_urls", ()) or ())
-        urls: List[str] = [content.media_url]
+        # best known CDN rendition first (full-res image / original photo), then the page URL
+        urls: List[str] = self.hq_urls(content.media_url, content.media_type)
         for u in alts:
             if u and u not in urls:
                 urls.append(u)
@@ -914,6 +951,10 @@ class SnapchatDownloader:
                         stream=False,
                         allow_redirects=True,
                     )
+                    if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+                        # not there (e.g. a rendition this snap doesn't have) — retrying won't help
+                        logger.debug(f"HTTP {r.status_code} for {u[:80]}")
+                        return None
                     r.raise_for_status()
                     data = r.content
                     if not data or len(data) < 16:
@@ -993,6 +1034,31 @@ def progress_bar(done: int, total: int, width: int = 14) -> str:
 def record_dl(chat_id: int, count: int = 1):
     bot_stats.total_downloads += count
     bot_stats.per_user[chat_id] = bot_stats.per_user.get(chat_id, 0) + count
+
+_MEDIA_ID_RE = re.compile(r"/([A-Za-z0-9_-]{15,})(?:\.\d+)?(?:\.[A-Z]{4,})?(?:\?|$)")
+
+def media_key(url: str) -> str:
+    """Stable id of a snap's media (same for every rendition / signed query)."""
+    m = _MEDIA_ID_RE.search(url or "")
+    return m.group(1) if m else (url or "").split("?")[0]
+
+def remember(store: List[str], keys) -> List[str]:
+    """Append new keys (keeping order) and cap the list at MAX_REMEMBERED."""
+    have = set(store)
+    for k in keys:
+        if k not in have:
+            have.add(k)
+            store.append(k)
+    del store[:-MAX_REMEMBERED]
+    return store
+
+def mark_downloaded(chat_id: int, username: str, items: List[SnapContent]):
+    remember(downloaded.setdefault(f"{chat_id}:{username}", []),
+             (media_key(c.media_url) for c in items))
+
+def not_downloaded(chat_id: int, username: str, items: List[SnapContent]) -> List[SnapContent]:
+    have = set(downloaded.get(f"{chat_id}:{username}", ()))
+    return [c for c in items if media_key(c.media_url) not in have]
 
 def add_history(chat_id: int, username: str):
     h = user_history.setdefault(chat_id, [])
@@ -1209,11 +1275,15 @@ async def show_main_menu(target, username: str, sess: Dict):
     auto    = bool(track and getattr(track, "auto_send", False))
 
     if not track:
-        status = "🔕 _Auto-notify off_"
+        status = "🔕 _Alerts off_"
     elif auto:
-        status = "🔔 *Auto-notify ON*  •  📨 *Auto-send ON*"
+        status = "🔔 *Alerts ON* (stories + highlights)\n📨 *Auto-send ON*"
     else:
-        status = "🔔 *Auto-notify ON*  •  _auto-send off_"
+        status = "🔔 *Alerts ON* (stories + highlights)\n_auto-send off_"
+
+    # "Only new" — what this chat hasn't received from this account yet
+    got_before = f"{chat_id}:{username}" in downloaded
+    fresh      = len(not_downloaded(chat_id, username, everything(sess))) if got_before else 0
 
     info: ProfileInfo = sess.get("info") or ProfileInfo()
     card = []
@@ -1258,6 +1328,13 @@ async def show_main_menu(target, username: str, sess: Dict):
             InlineKeyboardButton("🖼️ Images Only",  callback_data=cb("dlall", username, "all", "img")),
             InlineKeyboardButton("🎥 Videos Only",  callback_data=cb("dlall", username, "all", "vid")),
         ],
+    ]
+    if got_before:
+        kbd.append([InlineKeyboardButton(
+            f"🆕 Only new since last download ({fresh})" if fresh
+            else "✅ You already have everything",
+            callback_data=cb("dlall", username, "new", "all") if fresh else cb("noop"))])
+    kbd += [
         [
             InlineKeyboardButton("🔔 Track" if not track else "🔕 Untrack",
                                  callback_data=cb("toggletrack", username)),
@@ -1266,7 +1343,7 @@ async def show_main_menu(target, username: str, sess: Dict):
     ]
     if track:
         kbd.append([InlineKeyboardButton(
-            "📨 Auto-send: ON  (tap to turn off)" if auto else "📨 Auto-send new stories: OFF",
+            "📨 Auto-send: ON  (tap to turn off)" if auto else "📨 Auto-send new stories & highlights: OFF",
             callback_data=cb("toggleauto", username))])
     last = []
     if info.avatar_url:
@@ -1445,6 +1522,8 @@ async def download_all_and_send(query, items: List[SnapContent],
             cap   = media_caption(item, f"{icon} {idx+1}/{total}  •  @{username}")
             ok    = await send_media_file(query.message, data, fname, ext, cap)
             done  += 1 if ok else 0
+            if ok:
+                mark_downloaded(chat_id, username, [item])
             if not ok:
                 failed += 1
         else:
@@ -1524,6 +1603,7 @@ async def zip_and_send(query, items: List[SnapContent],
                     used_names.add(fname)
                     zf.writestr(fname, data)
                     added += 1
+                    mark_downloaded(chat_id, username, [item])
                 else:
                     failed += 1
 
@@ -1572,12 +1652,15 @@ Just send a username — full menu with pagination, filters
 Add a number for only the newest ones:
 `/recent user 5` • `/spot user 3` • `/dl user 10`
 ⭐ Saved highlights: tap *Highlights* in the menu
+🆕 *Only new*: button skips what you already got
 🔗 You can also paste a snapchat.com profile link
 ━━━━━━━━━━━━━━━━━━━━━━━
 🔔 *TRACKING*
-`/track user`   — notify on new stories
-`/autosend user` — also send new stories
-                  straight to this chat (toggle)
+`/track user`   — alert on new stories AND
+                  new highlight snaps
+`/autosend user` — also send them straight
+                  to this chat (toggle)
+`/checknow`     — check tracked users now
 `/untrack user` — stop tracking
 `/mytracks`     — list tracked users
 `/export`       — export tracked users as JSON file
@@ -1590,9 +1673,9 @@ Add a number for only the newest ones:
 `/history`  — recent searches
 `/help`     — this message
 ━━━━━━━━━━━━━━━━━━━━━━━
-📁 *File names:*
-`user_story_2024-01-15_14-30.jpg`
-`user_spotlight_2024-01-15_14-30.mp4`
+🎞️ *Quality:* best Snapchat serves — full-res
+photos, 480–540p videos, 1080px profile photo
+📁 *File names:* `user_2024-01-15.jpg`
 """
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1700,7 +1783,9 @@ async def _quick_send(update: Update, items: List[SnapContent],
                 media_caption(item, f"{icon} {idx+1}/{total}  •  @{username}"),
             )
             done += 1 if ok else 0
-            if not ok:
+            if ok:
+                mark_downloaded(chat_id, username, [item])
+            else:
                 failed += 1
         else:
             failed += 1
@@ -1793,20 +1878,12 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"ℹ️ Already tracking @{u}")
         return
     msg = await update.message.reply_text(f"🔍 Checking @{u}…")
-    dl  = SnapchatDownloader()
-    s, sp = await asyncio.to_thread(dl.get_all, u)
-    if not s and not sp:
+    if await _start_tracking(chat_id, u) is None:
         await msg.edit_text(f"❌ @{u} has no public content.")
         return
-    user_tracks[key] = UserTrack(
-        chat_id=chat_id, username=u,
-        last_check=time.time(),
-        last_story_time=s[0].timestamp if s else 0,
-    )
-    _save_data()
     await msg.edit_text(
         f"🔔 *Now tracking @{u}!*\n"
-        f"You'll be notified when new stories appear.\n"
+        f"You'll be notified about new stories and new highlight snaps.\n"
         f"Get them sent automatically: /autosend {md_escape(u)}\n\n"
         f"Stop with: /untrack {md_escape(u)}",
         parse_mode="Markdown",
@@ -1827,7 +1904,7 @@ def render_mytracks(chat_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     mine = [t for t in user_tracks.values() if t.chat_id == chat_id]
     if not mine:
         return "📭 No tracked users.\nUse /track username", None
-    lines = ["🔔 *Tracked Users:*", "_📨 = new stories are auto-sent here_\n"]
+    lines = ["🔔 *Tracked Users:*", "_📨 = new stories & highlights are auto-sent here_\n"]
     kbd   = []
     for t in mine:
         auto = getattr(t, "auto_send", False)
@@ -1846,17 +1923,19 @@ async def mytracks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="Markdown", reply_markup=markup)
 
 async def _start_tracking(chat_id: int, username: str, auto_send: bool = False,
-                          stories: Optional[List[SnapContent]] = None) -> Optional[UserTrack]:
-    """Track `username` for this chat with a story baseline (fetches if needed).
-    Returns None when the profile has no public content."""
-    if stories is None:
-        s, sp = await asyncio.to_thread(SnapchatDownloader().get_all, username)
-        if not s and not sp:
+                          profile: Optional[Dict] = None) -> Optional[UserTrack]:
+    """Track `username` for this chat, with baselines so existing stories and
+    highlights don't alert. `profile` = get_profile() result or a session (fetched
+    if None). Returns None when the profile has no public content."""
+    if profile is None:
+        profile = await asyncio.to_thread(SnapchatDownloader().get_profile, username)
+        if not has_content(profile):
             return None
-        stories = s
+    stories = profile.get("stories") or []
+    hl_keys = [media_key(c.media_url) for h in profile.get("highlights") or [] for c in h.items]
     track = UserTrack(chat_id=chat_id, username=username, last_check=time.time(),
                       last_story_time=stories[0].timestamp if stories else 0,
-                      auto_send=auto_send)
+                      auto_send=auto_send, hl_seen=remember([], hl_keys))
     user_tracks[f"{chat_id}:{username}"] = track
     _save_data()
     return track
@@ -1874,7 +1953,7 @@ async def autosend_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await msg.edit_text(
             f"🔔📨 *Now tracking @{u} with auto-send ON*\n"
-            f"New stories will be sent straight to this chat "
+            f"New stories and new highlight snaps will be sent straight to this chat "
             f"(up to {AUTO_SEND_MAX} per alert).\n\n"
             f"Turn off: /autosend {md_escape(u)}  •  Stop tracking: /untrack {md_escape(u)}",
             parse_mode="Markdown")
@@ -1883,9 +1962,29 @@ async def autosend_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _save_data()
     await update.message.reply_text(
         f"📨 Auto-send for @{md_escape(u)}: *{'ON' if track.auto_send else 'OFF'}*\n"
-        + ("New stories will be sent straight to this chat."
+        + ("New stories and highlight snaps will be sent straight to this chat."
            if track.auto_send else "You'll still get a notification with an Open button."),
         parse_mode="Markdown")
+
+async def checknow_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Run the tracking check for this chat's accounts right now."""
+    from types import SimpleNamespace
+    chat_id = update.effective_chat.id
+    mine = [t for t in user_tracks.values() if t.chat_id == chat_id]
+    if not mine:
+        await update.message.reply_text("📭 No tracked users.\nUse /track username")
+        return
+    if _get_track_lock().locked():
+        await update.message.reply_text(
+            "⏳ A check is already running — any alerts will arrive in a moment.")
+        return
+    msg = await update.message.reply_text(
+        f"🔍 Checking {len(mine)} tracked account{'s' if len(mine) != 1 else ''} now…")
+    checked, hits = await check_new_stories(SimpleNamespace(bot=context.bot), only_chat=chat_id)
+    await msg.edit_text(
+        f"✅ Checked {checked} account{'s' if checked != 1 else ''} — "
+        + (f"{hits} with new stories/highlights (alerts sent)." if hits
+           else "nothing new right now."))
 
 # ── Export / Import tracked users ──────────────────────────
 MAX_IMPORT = 100
@@ -1908,7 +2007,6 @@ async def _process_track_import(chat_id: int, usernames: List[str], progress_cb=
       no_content — [username] profile has no public content (not added)
       skipped    — [username] already tracked or fetch error
     """
-    dl = SnapchatDownloader()
     added, no_content, skipped = [], [], []
     total = len(usernames)
     for i, u in enumerate(usernames, 1):
@@ -1917,14 +2015,9 @@ async def _process_track_import(chat_id: int, usernames: List[str], progress_cb=
             skipped.append(u)
         else:
             try:
-                s, sp = await asyncio.to_thread(dl.get_all, u)
-                if s or sp:
-                    user_tracks[key] = UserTrack(
-                        chat_id=chat_id, username=u,
-                        last_check=time.time(),
-                        last_story_time=s[0].timestamp if s else int(time.time()),
-                    )
-                    added.append((u, s[0].timestamp if s else 0))
+                track = await _start_tracking(chat_id, u)
+                if track is not None:
+                    added.append((u, track.last_story_time))
                 else:
                     no_content.append(u)
             except Exception as e:
@@ -2220,9 +2313,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _save_data()
             await _toast(query, "🔕 Untracked!", show_alert=False)
         else:
-            s = get_sess(username)
-            await _start_tracking(chat_id, username,
-                                  stories=s["stories"] if s else [])
+            if await _start_tracking(chat_id, username, profile=get_sess(username)) is None:
+                await _toast(query, "❌ No public content to track.", show_alert=True)
+                return
             await _toast(query, "🔔 Tracking!", show_alert=False)
         s = get_sess(username)
         if s:
@@ -2340,7 +2433,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         icon  = "🎥" if ext in _VIDEO_EXTS else "🖼️"
         cap   = media_caption(item, f"{icon} @{username}  •  "
                  f"{datetime.fromtimestamp(item.timestamp).strftime('%Y-%m-%d %H:%M')}")
-        await send_media_file(query.message, data, fname, ext, cap)
+        if await send_media_file(query.message, data, fname, ext, cap):
+            mark_downloaded(chat_id, username, [item])
         record_dl(chat_id)
         _save_data()
         await query.edit_message_text("✅ Sent!")
@@ -2359,6 +2453,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if kind == "all":
             items = everything(s)
             label = "items"
+        elif kind == "new":
+            items = not_downloaded(chat_id, username, everything(s))
+            label = "new items"
         else:
             items = pool_for_kind(s, kind)
             label = kind_label(s, kind)
@@ -2427,75 +2524,127 @@ async def auto_send_new(bot, key: str, track: UserTrack,
         if result:
             data, ext = result
             icon = "🎥" if ext in _VIDEO_EXTS else "🖼️"
-            cap  = (f"{icon} {i}/{len(batch)}  •  @{track.username}  •  "
-                    f"{datetime.fromtimestamp(item.timestamp):%Y-%m-%d %H:%M}")
+            cap  = media_caption(item, f"{icon} {i}/{len(batch)}  •  @{track.username}  •  "
+                                       f"{datetime.fromtimestamp(item.timestamp):%Y-%m-%d %H:%M}")
             if await send_media_file(target, data, make_filename(item, ext), ext, cap):
                 sent += 1
+                mark_downloaded(track.chat_id, track.username, [item])
         await asyncio.sleep(SEND_DELAY)
     record_dl(track.chat_id, sent)
     return sent
 
 
-async def check_new_stories(context: ContextTypes.DEFAULT_TYPE):
-    if not user_tracks:
-        logger.info("Track check: no users tracked")
-        return
-    dl      = SnapchatDownloader()
-    changed = False
+def _alert_footer(auto: bool, n: int) -> str:
+    if not auto:
+        return "Tap below to browse & download 👇"
+    if n <= AUTO_SEND_MAX:
+        return "📨 Sending them here now…"
+    return f"📨 Sending the first {AUTO_SEND_MAX} here now — tap below for the rest 👇"
 
-    for key, track in list(user_tracks.items()):
-        try:
-            stories, _ = await asyncio.to_thread(dl.get_all, track.username)
-            track.last_check = time.time()
-            changed = True
 
-            if track.last_story_time == 0:
-                # First check after tracking started — record a baseline
-                # so existing stories don't trigger a false notification.
-                if stories:
-                    track.last_story_time = stories[0].timestamp
-                continue
+async def _send_alert(bot, key: str, track: UserTrack, text: str,
+                      new_items: List[SnapContent], what: str) -> None:
+    kbd = InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"📥 Open @{track.username}", callback_data=cb("reopen", track.username))]])
+    await bot.send_message(chat_id=track.chat_id, text=text,
+                           parse_mode="Markdown", reply_markup=kbd)
+    logger.info(f"NOTIFICATION sent: @{track.username} {len(new_items)} new {what} "
+                f"→ chat {track.chat_id}")
+    if getattr(track, "auto_send", False):
+        sent = await auto_send_new(bot, key, track, new_items)
+        logger.info(f"AUTO-SEND: @{track.username} {sent}/"
+                    f"{min(len(new_items), AUTO_SEND_MAX)} {what} → chat {track.chat_id}")
 
-            if stories and stories[0].timestamp > track.last_story_time:
-                new_items = [s for s in stories if s.timestamp > track.last_story_time]
-                new_count = len(new_items)
-                # Move the baseline first, so a failed send is never repeated
-                track.last_story_time = stories[0].timestamp
-                auto = getattr(track, "auto_send", False)
-                if not auto:
-                    footer = "Tap below to browse & download 👇"
-                elif new_count <= AUTO_SEND_MAX:
-                    footer = "📨 Sending them here now…"
-                else:
-                    footer = (f"📨 Sending the first {AUTO_SEND_MAX} here now — "
-                              "tap below for the rest 👇")
-                kbd = InlineKeyboardMarkup([[
-                    InlineKeyboardButton(
-                        f"📥 Open @{track.username}",
-                        callback_data=cb("reopen", track.username),
-                    )
-                ]])
-                await context.bot.send_message(
-                    chat_id=track.chat_id,
-                    text=(
-                        f"🔔 *@{track.username}* posted "
-                        f"{new_count} new stor{'ies' if new_count > 1 else 'y'}!\n\n"
-                        f"{footer}"
-                    ),
-                    parse_mode="Markdown",
-                    reply_markup=kbd,
-                )
-                logger.info(f"NOTIFICATION sent: @{track.username} "
-                            f"{new_count} new → chat {track.chat_id}")
-                if auto:
-                    sent = await auto_send_new(context.bot, key, track, new_items)
-                    logger.info(f"AUTO-SEND: @{track.username} {sent}/"
-                                f"{min(new_count, AUTO_SEND_MAX)} → chat {track.chat_id}")
-        except Exception as e:
-            logger.error(f"Track check error ({track.username}): {e}")
 
-    if changed:
+async def _check_track_stories(bot, key: str, track: UserTrack,
+                               stories: List[SnapContent]) -> bool:
+    """Alert (and auto-send) story snaps newer than the last one seen."""
+    if track.last_story_time == 0:
+        # First check after tracking started — record a baseline
+        # so existing stories don't trigger a false notification.
+        if stories:
+            track.last_story_time = stories[0].timestamp
+        return False
+    if not stories or stories[0].timestamp <= track.last_story_time:
+        return False
+    new_items = [s for s in stories if s.timestamp > track.last_story_time]
+    # Move the baseline first, so a failed send is never repeated
+    track.last_story_time = stories[0].timestamp
+    n    = len(new_items)
+    text = (f"🔔 *@{track.username}* posted {n} new stor{'ies' if n > 1 else 'y'}!\n\n"
+            f"{_alert_footer(getattr(track, 'auto_send', False), n)}")
+    await _send_alert(bot, key, track, text, new_items, "stories")
+    return True
+
+
+async def _check_track_highlights(bot, key: str, track: UserTrack,
+                                  highlights: List[Highlight],
+                                  stories: List[SnapContent]) -> bool:
+    """Alert (and auto-send) snaps newly added to the user's saved highlights."""
+    current = [(h, c) for h in highlights for c in h.items]
+    keys    = [media_key(c.media_url) for _, c in current]
+    if getattr(track, "hl_seen", None) is None:
+        track.hl_seen = remember([], keys)          # baseline: nothing existing is "new"
+        return False
+    seen       = set(track.hl_seen)
+    story_keys = {media_key(s.media_url) for s in stories}   # already alerted as stories
+    new = [(h, c) for (h, c), k in zip(current, keys)
+           if k not in seen and k not in story_keys]
+    remember(track.hl_seen, keys)
+    if not new:
+        return False
+    per_title: Dict[str, int] = {}
+    for h, _ in new:
+        per_title[h.title] = per_title.get(h.title, 0) + 1
+    lines = "\n".join(f"• {md_escape(t)} — {k} snap{'s' if k != 1 else ''}"
+                      for t, k in list(per_title.items())[:10])
+    n    = len(new)
+    text = (f"⭐ *@{track.username}* added {n} new highlight snap{'s' if n != 1 else ''}!\n"
+            f"{lines}\n\n{_alert_footer(getattr(track, 'auto_send', False), n)}")
+    await _send_alert(bot, key, track, text, [c for _, c in new], "highlight snaps")
+    return True
+
+
+_track_lock: Optional[asyncio.Lock] = None
+
+def _get_track_lock() -> asyncio.Lock:
+    global _track_lock
+    if _track_lock is None:
+        _track_lock = asyncio.Lock()
+    return _track_lock
+
+
+async def check_new_stories(context: ContextTypes.DEFAULT_TYPE,
+                            only_chat: Optional[int] = None) -> Tuple[int, int]:
+    """Check tracked users for new stories + highlight snaps.
+    Returns (accounts checked, accounts with something new)."""
+    lock = _get_track_lock()
+    if lock.locked():
+        logger.info("Track check skipped: another check is still running")
+        return 0, 0
+    async with lock:
+        tracks = [(k, t) for k, t in list(user_tracks.items())
+                  if only_chat is None or t.chat_id == only_chat]
+        if not tracks:
+            logger.info("Track check: no users tracked")
+            return 0, 0
+        dl = SnapchatDownloader()
+        checked = hits = 0
+        for key, track in tracks:
+            try:
+                profile = await asyncio.to_thread(dl.get_profile, track.username)
+                track.last_check = time.time()
+                if not has_content(profile):
+                    continue    # page failed or profile gone — never treat as "empty"
+                checked += 1
+                a = await _check_track_stories(context.bot, key, track, profile["stories"])
+                b = await _check_track_highlights(context.bot, key, track,
+                                                  profile["highlights"], profile["stories"])
+                hits += bool(a or b)
+            except Exception as e:
+                logger.error(f"Track check error ({track.username}): {e}")
         _save_data()
+        return checked, hits
 
 
 async def _run_tracking_check(app) -> None:
@@ -2631,6 +2780,7 @@ def main():
     app.add_handler(CommandHandler("zip",      quick_zip))
     app.add_handler(CommandHandler("track",    track_command))
     app.add_handler(CommandHandler("autosend", autosend_command))
+    app.add_handler(CommandHandler("checknow", checknow_command))
     app.add_handler(CommandHandler("untrack",  untrack_command))
     app.add_handler(CommandHandler("mytracks", mytracks_command))
     app.add_handler(CommandHandler("export",   export_tracks_command))
