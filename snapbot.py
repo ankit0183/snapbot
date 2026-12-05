@@ -115,6 +115,7 @@ class SnapContent:
     is_spotlight: bool = False
     alt_urls:     tuple = ()   # extra rendition URLs (higher quality candidates)
     title:        str  = ""    # spotlight title / highlight name (shown in captions)
+    snap_id:      str  = ""    # Spotlight id (lets an expired link be refreshed)
 
 @dataclass
 class ProfileInfo:
@@ -123,6 +124,7 @@ class ProfileInfo:
     website:      str = ""
     subscribers:  int = 0
     avatar_url:   str = ""
+    has_spotlights: bool = False   # Snapchat says the account has Spotlights (even if the web hides them)
 
 @dataclass
 class Highlight:
@@ -189,6 +191,10 @@ user_history: Dict[int, List[str]]  = _db.setdefault("history", {})
 # "<chat_id>:<username>" → media keys this chat already received (for "🆕 Only new")
 downloaded:   Dict[str, List[str]]  = _db.setdefault("downloaded", {})
 MAX_REMEMBERED = 5000   # per chat+user / per tracked highlight baseline
+# username → {spotlight id: {url, ts, title, views}} — every Spotlight the bot has seen.
+# Snapchat's web profile only lists the most recent ones; this keeps the older ones.
+spot_archive: Dict[str, Dict[str, Dict]] = _db.setdefault("spot_archive", {})
+MAX_ARCHIVED_SPOTS = 3000   # per account
 
 user_sessions: Dict[int, Dict] = {}
 cancel_flags:  Dict[int, bool] = {}
@@ -488,6 +494,7 @@ class SnapchatDownloader:
                     website=str(o.get("websiteUrl") or ""),
                     subscribers=subs,
                     avatar_url=str(o.get("profilePictureUrl") or ""),
+                    has_spotlights=bool(o.get("hasSpotlightHighlights")),
                 )
         for j in data.get("__ld__") or []:          # SEO fallback
             me = j.get("mainEntity") if j.get("@type") == "ProfilePage" else None
@@ -525,7 +532,8 @@ class SnapchatDownloader:
                 views = max(int(tile.get("viewCount") or 0), int(v.get("viewCount") or 0))
                 _add(spots, SnapContent(username=username, media_url=url, media_type=1,
                                         timestamp=ts, views=views, is_spotlight=True,
-                                        title=str(tile.get("title") or "").strip()))
+                                        title=str(tile.get("title") or "").strip(),
+                                        snap_id=str(v.get("id") or tile.get("id") or "")))
 
             elif kind == "story":
                 href = str(e.get("href") or tile.get("href") or "")
@@ -881,6 +889,69 @@ class SnapchatDownloader:
         return {"stories": stories, "spotlights": spotlights, "highlights": highlights,
                 "info": self._parse_profile_info(data, username)}
 
+    # ── Single Spotlight from a shared link ─────────────────────────────────
+    # The website lists only the Spotlights Snapchat chooses to publish on a
+    # profile page, but each Spotlight's own page (the app's Share → Copy link)
+    # carries its video.
+    _SPOT_LINK_RE  = re.compile(
+        r"snapchat\.com/(?:@([A-Za-z0-9._-]+)/|p/[A-Za-z0-9-]+/)?spotlight/([A-Za-z0-9_-]{20,})", re.I)
+    _SHORT_LINK_RE = re.compile(
+        r"(?:https?://)?(?:t\.snapchat\.com|(?:www\.)?snapchat\.com/t)/[A-Za-z0-9_-]+", re.I)
+
+    def resolve_link(self, text: str) -> str:
+        """Expand a snapchat.com/t/… (or t.snapchat.com/…) short link to its target URL."""
+        m = self._SHORT_LINK_RE.search(text or "")
+        if not m:
+            return text
+        url = m.group(0) if m.group(0).lower().startswith("http") else "https://" + m.group(0)
+        try:
+            return self.session.get(url, timeout=20, allow_redirects=True).url
+        except requests.RequestException as e:
+            logger.debug(f"short link {url}: {e}")
+            return text
+
+    def get_spotlight(self, link: str) -> Optional[SnapContent]:
+        """The video of one Spotlight, from its share link (None if Snapchat withholds it)."""
+        m = self._SPOT_LINK_RE.search(link or "")
+        if not m:
+            return None
+        sid = m.group(2)
+        try:
+            html = self.session.get(f"https://www.snapchat.com/spotlight/{sid}", timeout=25).text
+        except requests.RequestException as e:
+            logger.warning(f"spotlight {sid[:20]}…: {e}")
+            return None
+        title, ld_url, ld_user, ld_ts = "", "", "", 0
+        for j in self._parse_ld_json(html):
+            if j.get("@type") == "VideoObject" and sid in f"{j.get('url', '')} {j.get('embedUrl', '')}":
+                title  = str(j.get("name") or "").strip()
+                ld_url = str(j.get("contentUrl") or "")
+                ld_user = str((j.get("creator") or {}).get("alternateName") or "")
+                try:
+                    ld_ts = int(datetime.fromisoformat(
+                        str(j.get("uploadDate", "")).replace("Z", "+00:00")).timestamp())
+                except ValueError:
+                    ld_ts = 0
+                break
+        for o in self._iter_dicts(self._parse_rsc_payload(html)):
+            if sid in (o.get("id"), o.get("rawSnapId")) and str(o.get("videoUrl", "")).startswith("http"):
+                try:
+                    views = int(o.get("viewCount") or 0)
+                except (TypeError, ValueError):
+                    views = 0
+                return SnapContent(
+                    username=str(o.get("postingUsername") or m.group(1) or ld_user or "spotlight").lower(),
+                    media_url=o["videoUrl"], media_type=1, views=views, is_spotlight=True,
+                    timestamp=(self._ms_to_s(o.get("uploadTimestampMs")) or ld_ts
+                               or self._ts_from_snap_id(sid) or int(time.time())),
+                    title=title, snap_id=sid)
+        if ld_url.startswith("http"):
+            return SnapContent(username=(m.group(1) or ld_user or "spotlight").lower(),
+                               media_url=ld_url, media_type=1, is_spotlight=True,
+                               timestamp=ld_ts or self._ts_from_snap_id(sid) or int(time.time()),
+                               title=title, snap_id=sid)
+        return None
+
     def get_full(self, username: str
                  ) -> Tuple[List[SnapContent], List[SnapContent], List[Highlight]]:
         """Stories, spotlights and saved highlights of a public profile."""
@@ -979,6 +1050,15 @@ class SnapchatDownloader:
             if got is not None:
                 best_data, best_ct, best_url = got[0], got[1], u
                 break
+
+        # A remembered Spotlight's link may have expired — get a fresh one from its page
+        if best_data is None and content.is_spotlight and getattr(content, "snap_id", ""):
+            fresh = self.get_spotlight(f"https://www.snapchat.com/spotlight/{content.snap_id}")
+            if fresh is not None and fresh.media_url not in urls:
+                got = _fetch_one(fresh.media_url)
+                if got is not None:
+                    best_data, best_ct, best_url = got[0], got[1], fresh.media_url
+                    content.media_url = fresh.media_url
 
         if best_data is None:
             logger.error(f"All {DOWNLOAD_RETRY} attempts failed: "
@@ -1113,18 +1193,47 @@ def kind_label(sess: Dict, kind: str) -> str:
     return {"stories": "current story", "recent": "recent",
             "spots": "spotlights"}.get(kind, kind)
 
+def archive_spotlights(username: str, spots: List[SnapContent]) -> None:
+    """Remember every Spotlight seen on a profile (call from the event loop only)."""
+    arch = spot_archive.setdefault(username, {})
+    for c in spots:
+        if c.snap_id:
+            arch[c.snap_id] = {"url": c.media_url, "ts": c.timestamp,
+                               "title": c.title, "views": c.views}
+    if len(arch) > MAX_ARCHIVED_SPOTS:
+        for sid in sorted(arch, key=lambda k: arch[k]["ts"])[:len(arch) - MAX_ARCHIVED_SPOTS]:
+            del arch[sid]
+
+def remembered_spotlights(username: str, current: List[SnapContent]) -> List[SnapContent]:
+    """Spotlights the bot saw before that the profile page no longer lists."""
+    live = {c.snap_id for c in current} | {media_key(c.media_url) for c in current}
+    out = []
+    for sid, a in spot_archive.get(username, {}).items():
+        if sid in live or media_key(a["url"]) in live:
+            continue
+        out.append(SnapContent(username=username, media_url=a["url"], media_type=1,
+                               timestamp=a["ts"], views=a.get("views", 0), is_spotlight=True,
+                               title=a.get("title", ""), snap_id=sid))
+    return out
+
 def make_session(chat_id: int, username: str, profile: Dict) -> Dict:
     """profile = SnapchatDownloader.get_profile(username)"""
-    return {
+    archive_spotlights(username, profile["spotlights"])
+    older = remembered_spotlights(username, profile["spotlights"])
+    sess = {
         "username":   username,
         "stories":    profile["stories"],
         "recent":     SnapchatDownloader.filter_recent(profile["stories"]),
-        "spotlights": profile["spotlights"],
+        "spotlights": profile["spotlights"] + older,
+        "spot_live":  len(profile["spotlights"]),   # listed on the profile right now
+        "spot_older": len(older),                   # remembered from earlier visits
         "highlights": profile["highlights"],
         "info":       profile.get("info") or ProfileInfo(),
         "spot_sort":  "views",
         "chat_id":    chat_id,
     }
+    sort_spotlights(sess, "views")
+    return sess
 
 def has_content(profile: Dict) -> bool:
     return bool(profile["stories"] or profile["spotlights"] or profile["highlights"])
@@ -1313,8 +1422,10 @@ async def show_main_menu(target, username: str, sess: Dict):
         f"🔴 Current story →  `{s}` snap{'s' if s != 1 else ''}\n"
         f"⭐ Saved stories →  `{len(hls)}`  ({hn} snap{'s' if hn != 1 else ''})\n"
         f"🕐 Recent 24h    →  `{r}`\n"
-        f"🔥 Spotlights     →  `{sp}`\n"
-        f"{'─' * 28}\n"
+        f"🔥 Spotlights     →  `{sp}`"
+        + ("  _(in app only — tap for help)_" if sp == 0 and info.has_spotlights else "")
+        + (f"  _(incl. {sess['spot_older']} older remembered)_" if sess.get("spot_older") else "")
+        + f"\n{'─' * 28}\n"
         f"{status}"
     )
     story_snaps = s + hn
@@ -1428,8 +1539,14 @@ async def show_list_menu(query, username: str, sess: Dict,
     if not pool:
         if ftype != "all":
             msg = f"❌ No {kind_label(sess, kind)} for this filter."
+        elif kind == "spots" and (sess.get("info") or ProfileInfo()).has_spotlights:
+            msg = (f"🔥 @{md_escape(username)} *has Spotlights*, but Snapchat only shows them "
+                   "inside the app — its website lists 0 for this profile, so no downloader "
+                   "can see them in the list.\n\n"
+                   "💡 *Get one anyway:* in the Snapchat app open the Spotlight → *Share* → "
+                   "*Copy link*, then paste the link here.")
         elif kind == "spots":
-            msg = (f"🔥 @{md_escape(username)} hasn't posted any public Spotlights.\n\n"
+            msg = (f"🔥 @{md_escape(username)} hasn't posted any Spotlights.\n\n"
                    "_Nothing is missing — Snapchat shows 0 Spotlights on this profile._")
         else:
             msg = f"❌ No {kind_label(sess, kind)} right now."
@@ -1453,6 +1570,10 @@ async def show_list_menu(query, username: str, sess: Dict,
     text = (
         f"{icon} *{label} — @{username}*\n"
         f"Filter: {flabel}  •  {len(pool)} items  •  Page {page}/{total_pages}"
+        + (f"\n{sess.get('spot_live', 0)} on the profile now + {sess['spot_older']} older "
+           "the bot remembered" if kind == "spots" and sess.get("spot_older") else "")
+        + ("\n_Missing one you see in the app? Paste its Spotlight link here._"
+           if kind == "spots" else "")
     )
 
     kbd = []
@@ -1685,6 +1806,8 @@ Add a number for only the newest ones:
 story on the profile (just like Snapchat)
 🆕 *Only new*: button skips what you already got
 🔗 You can also paste a snapchat.com profile link
+🔥 *Spotlight link* (app: Share → Copy link) —
+paste it to download that Spotlight
 ━━━━━━━━━━━━━━━━━━━━━━━
 🔔 *TRACKING*
 `/track user`   — alert on new stories AND
@@ -2197,8 +2320,43 @@ def extract_username(text: str) -> str:
     name = m.group(1) if m else (text.split() or [""])[0]
     return name.strip().lstrip("@").rstrip("/").lower()
 
+async def handle_spotlight_link(update: Update, link: str):
+    """Download one Spotlight from its share link."""
+    chat_id = update.effective_chat.id
+    msg  = await update.message.reply_text("🔥 Fetching Spotlight…")
+    dl   = SnapchatDownloader()
+    item = await asyncio.to_thread(dl.get_spotlight, link)
+    if item is None:
+        await msg.edit_text(
+            "❌ Snapchat doesn't serve this Spotlight on the web — it may be private, "
+            "removed, or limited to the app. There's no public copy to download.")
+        return
+    result = await asyncio.to_thread(dl.download_file, item)
+    if not result:
+        await msg.edit_text("❌ Download failed — the video may have expired. Try again later.")
+        return
+    data, ext = result
+    views = f"  •  👀 {fmt_count(item.views)}" if item.views else ""
+    cap   = media_caption(item, f"🔥 Spotlight  •  @{item.username}  •  "
+                                f"{datetime.fromtimestamp(item.timestamp):%Y-%m-%d}{views}")
+    if await send_media_file(update.message, data, make_filename(item, ext), ext, cap):
+        mark_downloaded(chat_id, item.username, [item])
+        record_dl(chat_id)
+        _save_data()
+        await msg.edit_text(f"✅ Spotlight from @{item.username} sent!")
+    else:
+        await msg.edit_text("❌ Couldn't send the file to Telegram. Try again.")
+
+
 async def handle_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    username = extract_username(update.message.text)
+    text = update.message.text or ""
+    if "snapchat.com" in text.lower():
+        if SnapchatDownloader._SHORT_LINK_RE.search(text):           # snapchat.com/t/… share link
+            text = await asyncio.to_thread(SnapchatDownloader().resolve_link, text)
+        if SnapchatDownloader._SPOT_LINK_RE.search(text):            # a single Spotlight
+            await handle_spotlight_link(update, text)
+            return
+    username = extract_username(text)
     if len(username) < 3:
         await update.message.reply_text("❌ Username too short (min 3 chars).")
         return
@@ -2229,10 +2387,9 @@ async def handle_username(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     add_history(chat_id, username)
-    _save_data()
-
-    sess = make_session(chat_id, username, profile)
+    sess = make_session(chat_id, username, profile)   # also remembers its Spotlights
     user_sessions[chat_id] = sess
+    _save_data()
     await show_main_menu(msg, username, sess)
 
 # ─────────────────────────────────────────────────────────────
@@ -2316,6 +2473,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         sess = make_session(chat_id, username, profile)
         user_sessions[chat_id] = sess
+        _save_data()
         await show_main_menu(query, username, sess)
         return
 
@@ -2669,6 +2827,7 @@ async def check_new_stories(context: ContextTypes.DEFAULT_TYPE,
                 if not has_content(profile):
                     continue    # page failed or profile gone — never treat as "empty"
                 checked += 1
+                archive_spotlights(track.username, profile["spotlights"])
                 a = await _check_track_stories(context.bot, key, track, profile["stories"])
                 b = await _check_track_highlights(context.bot, key, track,
                                                   profile["highlights"], profile["stories"])
