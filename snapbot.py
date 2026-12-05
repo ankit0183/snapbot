@@ -1085,6 +1085,8 @@ def everything(sess: Dict) -> List[SnapContent]:
     return sess["stories"] + sess["spotlights"] + all_highlight_items(sess)
 
 def pool_for_kind(sess: Dict, kind: str) -> List[SnapContent]:
+    if kind == "allstories":                       # Stories tab: current + every saved story
+        return sess["stories"] + all_highlight_items(sess)
     if kind == "hlall":
         return all_highlight_items(sess)
     if kind.startswith("hl"):
@@ -1101,12 +1103,15 @@ def md_escape(text: str) -> str:
     return re.sub(r"([_*`\[])", r"\\\1", text or "")
 
 def kind_label(sess: Dict, kind: str) -> str:
+    if kind == "allstories":
+        return "stories"
     if kind == "hlall":
-        return "highlights"
+        return "saved stories"
     if kind.startswith("hl"):
         h = _highlight_for_kind(sess, kind)
-        return f"highlight '{md_safe(h.title)}'" if h else "highlight"
-    return {"stories": "stories", "recent": "recent", "spots": "spotlights"}.get(kind, kind)
+        return f"saved story '{md_safe(h.title)}'" if h else "saved story"
+    return {"stories": "current story", "recent": "recent",
+            "spots": "spotlights"}.get(kind, kind)
 
 def make_session(chat_id: int, username: str, profile: Dict) -> Dict:
     """profile = SnapchatDownloader.get_profile(username)"""
@@ -1277,9 +1282,10 @@ async def show_main_menu(target, username: str, sess: Dict):
     if not track:
         status = "🔕 _Alerts off_"
     elif auto:
-        status = "🔔 *Alerts ON* (stories + highlights)\n📨 *Auto-send ON*"
+        status = "🔔 *Alerts ON* (new + saved stories)\n📨 *Auto-send ON*"
     else:
-        status = "🔔 *Alerts ON* (stories + highlights)\n_auto-send off_"
+        status = "🔔 *Alerts ON* (new + saved stories)\n_auto-send off_"
+    story_tiles = (1 if s else 0) + len(hls)     # what Snapchat's Stories tab shows
 
     # "Only new" — what this chat hasn't received from this account yet
     got_before = f"{chat_id}:{username}" in downloaded
@@ -1304,21 +1310,24 @@ async def show_main_menu(target, username: str, sess: Dict):
         f"👻 *@{username}*\n"
         + ("\n".join(card) + "\n" if card else "")
         + f"{'─' * 28}\n"
-        f"📖 Stories        →  `{s}`\n"
+        f"🔴 Current story →  `{s}` snap{'s' if s != 1 else ''}\n"
+        f"⭐ Saved stories →  `{len(hls)}`  ({hn} snap{'s' if hn != 1 else ''})\n"
         f"🕐 Recent 24h    →  `{r}`\n"
         f"🔥 Spotlights     →  `{sp}`\n"
-        f"⭐ Highlights     →  `{len(hls)}`  ({hn} snap{'s' if hn != 1 else ''})\n"
         f"{'─' * 28}\n"
         f"{status}"
     )
+    story_snaps = s + hn
     kbd = [
         [
-            InlineKeyboardButton(f"📖 Stories ({s})",    callback_data=cb("menu", username, "stories", 1, "all")),
-            InlineKeyboardButton(f"🕐 Recent ({r})",     callback_data=cb("menu", username, "recent",  1, "all")),
+            InlineKeyboardButton(
+                f"📖 Stories — {story_tiles} stor{'y' if story_tiles == 1 else 'ies'}  •  "
+                f"{story_snaps} snap{'s' if story_snaps != 1 else ''}",
+                callback_data=cb("stab", username, 1)),
         ],
         [
+            InlineKeyboardButton(f"🕐 Recent ({r})",     callback_data=cb("menu", username, "recent",  1, "all")),
             InlineKeyboardButton(f"🔥 Spotlights ({sp})", callback_data=cb("menu", username, "spots", 1, "all")),
-            InlineKeyboardButton(f"⭐ Highlights ({len(hls)})", callback_data=cb("hls", username, 1)),
         ],
         [
             InlineKeyboardButton("📥 Download ALL",   callback_data=cb("dlall", username, "all", "all")),
@@ -1343,7 +1352,7 @@ async def show_main_menu(target, username: str, sess: Dict):
     ]
     if track:
         kbd.append([InlineKeyboardButton(
-            "📨 Auto-send: ON  (tap to turn off)" if auto else "📨 Auto-send new stories & highlights: OFF",
+            "📨 Auto-send: ON  (tap to turn off)" if auto else "📨 Auto-send new stories: OFF",
             callback_data=cb("toggleauto", username))])
     last = []
     if info.avatar_url:
@@ -1353,57 +1362,78 @@ async def show_main_menu(target, username: str, sess: Dict):
     await _edit(target, text, InlineKeyboardMarkup(kbd))
 
 
-async def show_highlights_menu(query, username: str, sess: Dict, page: int):
-    hls = sess.get("highlights") or []
-    if not hls:
-        await _edit(query, f"❌ @{md_escape(username)} has no saved highlights.",
-                    InlineKeyboardMarkup([[InlineKeyboardButton(
-                        "🔙 Back", callback_data=cb("back", username))]]))
+async def show_stories_tab(query, username: str, sess: Dict, page: int):
+    """Snapchat-style Stories tab: the current story first, then every saved story."""
+    stories = sess["stories"]
+    hls     = sess.get("highlights") or []
+    back    = InlineKeyboardButton("🔙 Back", callback_data=cb("back", username))
+
+    rows: List[Tuple[str, str]] = []                    # (button text, callback data)
+    if stories:
+        n = len(stories)
+        rows.append((f"🔴 Current story  •  {n} snap{'s' if n != 1 else ''}  •  "
+                     f"{human_age(stories[0].timestamp)}",
+                     cb("menu", username, "stories", 1, "all")))
+    for i, h in enumerate(hls):
+        title = h.title if len(h.title) <= 22 else h.title[:21] + "…"
+        n     = len(h.items)
+        rows.append((f"⭐ {title}  •  {n} snap{'s' if n != 1 else ''}  •  "
+                     f"{datetime.fromtimestamp(h.timestamp):%Y-%m-%d}",
+                     cb("menu", username, f"hl{i}", 1, "all")))
+
+    if not rows:
+        await _edit(query,
+                    f"📖 *Stories — @{username}*\n\nNo public stories right now.\n\n"
+                    "_Snapchat deletes a story after 24h unless the user saves it "
+                    "to their profile — saved ones appear here._",
+                    InlineKeyboardMarkup([[back]]))
         return
 
-    total_pages = max(1, math.ceil(len(hls) / ITEMS_PER_PAGE))
+    total_pages = max(1, math.ceil(len(rows) / ITEMS_PER_PAGE))
     page  = max(1, min(page, total_pages))
     start = (page - 1) * ITEMS_PER_PAGE
-    total_snaps = sum(len(h.items) for h in hls)
+    total_snaps = len(stories) + sum(len(h.items) for h in hls)
 
-    text = (f"⭐ *Highlights — @{username}*\n"
-            f"{len(hls)} highlights  •  {total_snaps} snaps  •  Page {page}/{total_pages}\n\n"
-            "_Tap a highlight to browse or download it_")
-    kbd = []
-    for i, h in enumerate(hls[start: start + ITEMS_PER_PAGE], start):
-        title = h.title if len(h.title) <= 22 else h.title[:21] + "…"
-        dt    = datetime.fromtimestamp(h.timestamp).strftime("%Y-%m-%d")
-        kbd.append([InlineKeyboardButton(
-            f"⭐ {title}  •  {len(h.items)} snap{'s' if len(h.items) != 1 else ''}  •  {dt}",
-            callback_data=cb("menu", username, f"hl{i}", 1, "all"),
-        )])
-
-    nav = []
-    if page > 1:
-        nav.append(InlineKeyboardButton("◀️", callback_data=cb("hls", username, page - 1)))
-    nav.append(InlineKeyboardButton(f" {page}/{total_pages} ", callback_data=cb("noop")))
-    if page < total_pages:
-        nav.append(InlineKeyboardButton("▶️", callback_data=cb("hls", username, page + 1)))
-    kbd.append(nav)
+    text = (f"📖 *Stories — @{username}*\n"
+            f"{'🔴 Current story' if stories else 'No current story'}  •  "
+            f"⭐ {len(hls)} saved  •  {total_snaps} snaps"
+            + (f"  •  Page {page}/{total_pages}" if total_pages > 1 else "")
+            + "\n\n_Tap a story to browse or download it_")
+    kbd = [[InlineKeyboardButton(t, callback_data=c)]
+           for t, c in rows[start: start + ITEMS_PER_PAGE]]
+    if total_pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton("◀️", callback_data=cb("stab", username, page - 1)))
+        nav.append(InlineKeyboardButton(f" {page}/{total_pages} ", callback_data=cb("noop")))
+        if page < total_pages:
+            nav.append(InlineKeyboardButton("▶️", callback_data=cb("stab", username, page + 1)))
+        kbd.append(nav)
     kbd.append([
-        InlineKeyboardButton(f"📥 Download ALL {total_snaps}",
-                             callback_data=cb("dlall", username, "hlall", "all")),
-        InlineKeyboardButton("🗜️ ZIP All", callback_data=cb("zip", username, "hlall", "all")),
+        InlineKeyboardButton(f"📥 Download all {total_snaps}",
+                             callback_data=cb("dlall", username, "allstories", "all")),
+        InlineKeyboardButton("🗜️ ZIP all", callback_data=cb("zip", username, "allstories", "all")),
     ])
-    kbd.append([InlineKeyboardButton("🔙 Back", callback_data=cb("back", username))])
+    kbd.append([back])
     await _edit(query, text, InlineKeyboardMarkup(kbd))
 
 
 async def show_list_menu(query, username: str, sess: Dict,
                          kind: str, page: int, ftype: str):
     is_hl    = kind.startswith("hl")
+    in_stories_tab = is_hl or kind == "stories"     # opened from the Stories tab
     back_btn = InlineKeyboardButton(
-        "🔙 Back", callback_data=cb("hls", username, 1) if is_hl else cb("back", username))
+        "🔙 Back", callback_data=cb("stab", username, 1) if in_stories_tab else cb("back", username))
     pool = filter_items(pool_for_kind(sess, kind), ftype)
     if not pool:
-        await _edit(query, f"❌ No {kind_label(sess, kind)} found"
-                    + (" for this filter." if ftype != "all" else "."),
-                    InlineKeyboardMarkup([[back_btn]]))
+        if ftype != "all":
+            msg = f"❌ No {kind_label(sess, kind)} for this filter."
+        elif kind == "spots":
+            msg = (f"🔥 @{md_escape(username)} hasn't posted any public Spotlights.\n\n"
+                   "_Nothing is missing — Snapchat shows 0 Spotlights on this profile._")
+        else:
+            msg = f"❌ No {kind_label(sess, kind)} right now."
+        await _edit(query, msg, InlineKeyboardMarkup([[back_btn]]))
         return
 
     total_pages = max(1, math.ceil(len(pool) / ITEMS_PER_PAGE))
@@ -1414,10 +1444,10 @@ async def show_list_menu(query, username: str, sess: Dict,
     if is_hl:
         h     = _highlight_for_kind(sess, kind)
         icon  = "⭐"
-        label = f"Highlight: {md_safe(h.title)}" if h else "Highlights"
+        label = f"Saved story: {md_safe(h.title)}" if h else "Saved stories"
     else:
-        icon  = {"stories": "📖", "recent": "🕐", "spots": "🔥"}[kind]
-        label = {"stories": "Stories", "recent": "Recent", "spots": "Spotlights"}[kind]
+        icon  = {"stories": "🔴", "recent": "🕐", "spots": "🔥"}[kind]
+        label = {"stories": "Current story", "recent": "Recent", "spots": "Spotlights"}[kind]
     flabel = {"all": "All", "img": "🖼️ Images", "vid": "🎥 Videos"}[ftype]
 
     text = (
@@ -1651,13 +1681,14 @@ Just send a username — full menu with pagination, filters
 `/zip user`     — ZIP everything
 Add a number for only the newest ones:
 `/recent user 5` • `/spot user 3` • `/dl user 10`
-⭐ Saved highlights: tap *Highlights* in the menu
+📖 *Stories* tab = current story + every saved
+story on the profile (just like Snapchat)
 🆕 *Only new*: button skips what you already got
 🔗 You can also paste a snapchat.com profile link
 ━━━━━━━━━━━━━━━━━━━━━━━
 🔔 *TRACKING*
 `/track user`   — alert on new stories AND
-                  new highlight snaps
+                  new snaps in saved stories
 `/autosend user` — also send them straight
                   to this chat (toggle)
 `/checknow`     — check tracked users now
@@ -1883,7 +1914,7 @@ async def track_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await msg.edit_text(
         f"🔔 *Now tracking @{u}!*\n"
-        f"You'll be notified about new stories and new highlight snaps.\n"
+        f"You'll be notified about new stories and new snaps in saved stories.\n"
         f"Get them sent automatically: /autosend {md_escape(u)}\n\n"
         f"Stop with: /untrack {md_escape(u)}",
         parse_mode="Markdown",
@@ -1904,7 +1935,7 @@ def render_mytracks(chat_id: int) -> Tuple[str, Optional[InlineKeyboardMarkup]]:
     mine = [t for t in user_tracks.values() if t.chat_id == chat_id]
     if not mine:
         return "📭 No tracked users.\nUse /track username", None
-    lines = ["🔔 *Tracked Users:*", "_📨 = new stories & highlights are auto-sent here_\n"]
+    lines = ["🔔 *Tracked Users:*", "_📨 = new stories are auto-sent here_\n"]
     kbd   = []
     for t in mine:
         auto = getattr(t, "auto_send", False)
@@ -1953,7 +1984,7 @@ async def autosend_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await msg.edit_text(
             f"🔔📨 *Now tracking @{u} with auto-send ON*\n"
-            f"New stories and new highlight snaps will be sent straight to this chat "
+            f"New stories (and new snaps in saved stories) will be sent straight to this chat "
             f"(up to {AUTO_SEND_MAX} per alert).\n\n"
             f"Turn off: /autosend {md_escape(u)}  •  Stop tracking: /untrack {md_escape(u)}",
             parse_mode="Markdown")
@@ -1962,7 +1993,7 @@ async def autosend_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _save_data()
     await update.message.reply_text(
         f"📨 Auto-send for @{md_escape(u)}: *{'ON' if track.auto_send else 'OFF'}*\n"
-        + ("New stories and highlight snaps will be sent straight to this chat."
+        + ("New stories (and new snaps in saved stories) will be sent straight to this chat."
            if track.auto_send else "You'll still get a notification with an Open button."),
         parse_mode="Markdown")
 
@@ -1983,7 +2014,7 @@ async def checknow_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     checked, hits = await check_new_stories(SimpleNamespace(bot=context.bot), only_chat=chat_id)
     await msg.edit_text(
         f"✅ Checked {checked} account{'s' if checked != 1 else ''} — "
-        + (f"{hits} with new stories/highlights (alerts sent)." if hits
+        + (f"{hits} with new stories (alerts sent)." if hits
            else "nothing new right now."))
 
 # ── Export / Import tracked users ──────────────────────────
@@ -2354,14 +2385,15 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"🗑️ Removed tracking for @{username}")
         return
 
-    # ── Saved highlights list ────────────────────────────
-    if action == "hls" and len(parts) >= 3:
+    # ── Stories tab (current + saved stories) ───────────
+    #    "hls" = the old Highlights button, kept so older menus still work
+    if action in ("stab", "hls") and len(parts) >= 3:
         username = parts[1]
         s = get_sess(username)
         if not s:
             await query.edit_message_text("⚠️ Session expired. Send username again.")
             return
-        await show_highlights_menu(query, username, s, int(parts[2]))
+        await show_stories_tab(query, username, s, int(parts[2]))
         return
 
     # ── Spotlight sort toggle ────────────────────────────
@@ -2599,9 +2631,9 @@ async def _check_track_highlights(bot, key: str, track: UserTrack,
     lines = "\n".join(f"• {md_escape(t)} — {k} snap{'s' if k != 1 else ''}"
                       for t, k in list(per_title.items())[:10])
     n    = len(new)
-    text = (f"⭐ *@{track.username}* added {n} new highlight snap{'s' if n != 1 else ''}!\n"
+    text = (f"⭐ *@{track.username}* added {n} new snap{'s' if n != 1 else ''} to saved stories!\n"
             f"{lines}\n\n{_alert_footer(getattr(track, 'auto_send', False), n)}")
-    await _send_alert(bot, key, track, text, [c for _, c in new], "highlight snaps")
+    await _send_alert(bot, key, track, text, [c for _, c in new], "saved-story snaps")
     return True
 
 
